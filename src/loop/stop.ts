@@ -16,6 +16,7 @@
  */
 import type { SessionLog } from '../session/log.ts'
 import { CarM8Error } from '../runtime-core/errors.ts'
+import { redactSecrets } from '../security/secrets.ts'
 import { appendSettlement } from './settlement.ts'
 
 export type StepOutcome = 'completed' | 'max-tokens' | 'null'
@@ -23,6 +24,38 @@ export type TurnEndReason = 'completed' | 'max-tokens' | 'aborted' | 'error' | '
 export type SideEffect = 'readonly' | 'write'
 
 export interface ToolCall { id: string; tool: string; args: Record<string, unknown> }
+
+/**
+ * M-10（安全复核 2026-11-29 P1）· toolCall 落链前 args 脱敏（K-FS-4 同红线：链上不得进密钥原文）：
+ * args 逐 string 叶子过 redactSecrets（模型面/链面同源——投影进后续模型历史即脱敏形态）；
+ * 命中数 > 0 时 meta.secretsInArgs 计数（thinking 块 secretsRedacted 同口径——审计可数不静默）。
+ * 零命中 = payload/meta 逐字节不变（既有链面与 golden 全兼容）；授权卡面为内存态原文，
+ * 与链面脱敏形态分立（用户确认仍见原文——确认保真优先）。
+ */
+export function redactToolCallForChain(call: ToolCall): { payload: ToolCall; secretsInArgs: number } {
+  let redacted = 0
+  const walk = (v: unknown): unknown => {
+    if (typeof v === 'string') {
+      const r = redactSecrets(v)
+      redacted += r.redacted
+      return r.text
+    }
+    if (Array.isArray(v)) return v.map(walk)
+    if (v && typeof v === 'object') {
+      const out: Record<string, unknown> = {}
+      for (const [k, val] of Object.entries(v as Record<string, unknown>)) out[k] = walk(val)
+      return out
+    }
+    return v
+  }
+  const args = (walk(call.args) ?? {}) as Record<string, unknown>
+  return { payload: { ...call, args }, secretsInArgs: redacted }
+}
+
+function appendToolCallForChain(log: SessionLog, actor: 'model' | 'runtime', turnId: string, call: ToolCall): void {
+  const r = redactToolCallForChain(call)
+  log.append(actor, 'toolCall', turnId, r.payload, r.secretsInArgs > 0 ? { secretsInArgs: r.secretsInArgs } : undefined)
+}
 export interface ToolDef {
   declaredSideEffect: SideEffect
   concludesTurn?: boolean
@@ -178,12 +211,12 @@ export async function runTurn(opts: {
     for (const call of calls) {
       if (signal?.aborted) {
         // 取消：未派发调用补记成对事件（日志无缺口）
-        log.append('runtime', 'toolCall', turnId, call)
+        appendToolCallForChain(log, 'runtime', turnId, call)
         log.append('runtime', 'toolResult', turnId, { id: call.id, error: 'aborted-before-dispatch' })
         continue
       }
       const def = tools.get(call.tool)
-      log.append('model', 'toolCall', turnId, call)
+      appendToolCallForChain(log, 'model', turnId, call)
       // G9（D-50）熔断预检：同签名连击已达阈值且本次同工具 → 不再派发（错误串须派发方知，
       // 预检口径 = 同工具紧邻重试——换工具探索不受影响；换参数异错误的甄别发生在 streak < 阈值期）。
       // 未派发也成对落链（与取消补记同纪律——日志无缺口），breakerTripped 交主循环收口。

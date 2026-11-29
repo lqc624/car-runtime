@@ -30,6 +30,11 @@ import { parentPort, workerData } from 'node:worker_threads'
 import { parse } from 'acorn'
 import { OutputLedger } from './ledger.ts'
 
+// H-4（安全复核 2026-11-29 P1）：worker 入口即清环境——process.env 是父进程副本，PTC 程序体
+// （new Function 求值面）可直读（`await import('node:child_process')` 同面）。求值任何模型
+// 代码前整清（fail-closed——程序体内无合法 env 需求，工具调用走 tools proxy 出站）。
+for (const k of Object.keys(process.env)) delete process.env[k]
+
 const port = parentPort!
 const pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
 

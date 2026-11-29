@@ -82,7 +82,7 @@ export async function runCode(req: PtcRequest, opts: RunCodeOpts): Promise<PtcRe
   }
   const started = Date.now()
   active++
-  // 1.8-D31：桥挂链供给（每次 runCode 一次）；null = 无遥测零 relay
+  // 1.8-D31：桥挂链供给（每次 runCode 一次——每程序新 worker；null = 无遥测零 relay）
   const relay = opts.spanBridge?.() ?? null
   opts.audit?.({ kind: 'ptc-start', description: req.description, toolCallId: req.toolCallId, budget })
   try {
@@ -94,10 +94,20 @@ export async function runCode(req: PtcRequest, opts: RunCodeOpts): Promise<PtcRe
         settled = true
         resolve(r)
       }
-      const worker = new Worker(WORKER_PATH, {
-        workerData: { code: req.code, budget },
-        resourceLimits: { maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 32 },
-      })
+      // M-3（安全复核 2026-11-29 P2）：Worker 构造同步抛错路径回收并发槽——原形态 active++
+      // 先行、构造抛错时 'exit' 永不触发 = 槽位泄漏，4 次后 PTC 永久 concurrency guard
+      let worker: Worker
+      try {
+        worker = new Worker(WORKER_PATH, {
+          workerData: { code: req.code, budget },
+          resourceLimits: { maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 32 },
+        })
+      } catch (err) {
+        active = Math.max(0, active - 1)
+        relay?.complete(started, Date.now(), 'error', err)
+        resolve({ ok: false, error: `worker-spawn-failed: ${err instanceof Error ? err.message : String(err)}`, wallMs: Date.now() - started, outputBytes: 0, kind: 'worker-error' })
+        return
+      }
       // 主线程侧兜底（worker 内计时器失效时强杀——双层预算）
       const killer = setTimeout(() => {
         void worker.terminate()
@@ -161,8 +171,8 @@ export async function runCode(req: PtcRequest, opts: RunCodeOpts): Promise<PtcRe
       // exit 可能先于 done（budget killer）——兜底 resolve 幂等由 settled 标志保证（1.27.0 前为 Promise 语义幂等）
     })
   } finally {
-    // active 递归在 exit 事件处理；此处为异常路径兜底
-    setTimeout(() => { active = Math.max(0, active - 0) }, 0)
+    // M-3 注记：active 递减收敛两处——worker 'exit'（正常/异常收口）+ Worker 构造同步抛错路径
+    // （构造失败不占槽）。原 finally 空操作（active - 0）已移除——并发槽位泄漏面收口。
   }
 }
 

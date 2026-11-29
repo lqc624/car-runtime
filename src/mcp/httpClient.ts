@@ -102,10 +102,20 @@ export function createHttpMcpTransport(spec: HttpMcpServerSpec): ClientTransport
     ...spec.headers,
   })
 
-  /** 流全读（JSON 响应） */
+  /** 流全读（JSON 响应）；L-3（安全复核 2026-11-29 低危）：16MB 上限——失控 server 响应无界累积面收口 */
+  const MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
   async function readAll(res: RawHttpResponse): Promise<Buffer> {
     const parts: Buffer[] = []
-    for await (const chunk of res.body) parts.push(Buffer.from(chunk))
+    let total = 0
+    for await (const chunk of res.body) {
+      const b = Buffer.from(chunk)
+      total += b.length
+      if (total > MAX_HTTP_RESPONSE_BYTES) {
+        try { (res.body as unknown as { destroy?: (e?: Error) => void }).destroy?.(new Error('response over cap')) } catch { /* 已断 */ }
+        throw new Error(`CAR-E-MCP: http response over ${MAX_HTTP_RESPONSE_BYTES} bytes——拒绝（L-3 响应上限）`)
+      }
+      parts.push(b)
+    }
     return Buffer.concat(parts)
   }
 

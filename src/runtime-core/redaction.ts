@@ -45,6 +45,14 @@ const ANCHOR_RE = /(sk[-_]|gh[pousr]_|xox|akia|rk_|npm_|-----begin|postgres|mysq
 const TRAILING_HOLD = 16
 
 /**
+ * M-11（安全复核 2026-11-29 P2）：pending 驻留上限——pending 含锚点词但未成命中时
+ * （`password` 等常见词驻留），原形态无上限增长且每个 delta 全量重扫 = O(n²)。
+ * 超限按最后一个换行局部 flush（flush 段过 redact 遮蔽完整命中；跨 flush 边界的
+ * 拼接形态理论残留 = 性能兜底的接受面，登记）。
+ */
+const PENDING_CAP = 64 * 1024
+
+/**
  * 流式脱敏器：push() 返回「当前可安全放行」的文本（已遮蔽），flush() 收口全量扫描。
  * 语义：不泄漏（任何已放行字节不可能成为命中的一部分）、不误遮（锚点未补齐成命中时
  * 原文放行）、粒度换正确性（疑似锚点驻留直到命中补齐或 flush——长行含假锚点时
@@ -70,6 +78,13 @@ export class StreamRedactor {
     if (m && m.index !== undefined) {
       out += this.#pending.slice(0, m.index)
       this.#pending = this.#pending.slice(m.index)
+      // M-11：驻留段超限 = 按最后换行局部 flush（防 O(n²) 增长；flush 段过 redact 遮蔽完整命中）
+      if (this.#pending.length > PENDING_CAP) {
+        const nl = this.#pending.lastIndexOf('\n')
+        const cut = nl > 0 ? nl + 1 : this.#pending.length - TRAILING_HOLD
+        out += redact(this.#pending.slice(0, cut)).redacted
+        this.#pending = this.#pending.slice(cut)
+      }
       return out
     }
     // 3) 无锚点：放行除尾部驻留窗外的全部（尾窗防锚点跨 chunk 拼合）

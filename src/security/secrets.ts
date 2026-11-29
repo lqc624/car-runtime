@@ -44,6 +44,10 @@ export const PATTERN_LIBRARY: SecretPattern[] = [
   { category: 'bearer-token', name: 'api_key kv', re: /['"]?api[_-]?key['"]?\s*[:=]\s*['"][A-Za-z0-9._-]{16,}['"]/gi, keyHints: ['api_key'] },
   { category: 'bearer-token', name: 'secret kv', re: /['"]?(client[_-]?secret|access[_-]?token)['"]?\s*[:=]\s*['"][A-Za-z0-9._-]{12,}['"]/gi },
   { category: 'bearer-token', name: 'password kv', re: /['"]?password['"]?\s*[:=]\s*['"][^\s'"]{8,}['"]/gi },
+  // M-12（安全复核 2026-11-29 P2）：无引号 kv 形态（.env / compose 的 `DB_PASSWORD=xyz…`——
+  // 既有 kv 规则全要求引号包裹，未加引号形态零覆盖）；值域 ≥16 字符 + L2 熵过滤（低熵
+  // 'changeme1234567890' 类不命中）；值域不含 ':'（URL 形态 token=https://… 不误伤）。
+  { category: 'bearer-token', name: 'kv-secret-unquoted', re: /(?:^|[\r\n;])[ \t]*[A-Za-z0-9_]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[A-Za-z0-9_]*\s*[:=][ \t]*[A-Za-z0-9+/=._~+-]{16,}/gi, keyHints: ['password', 'secret', 'token', 'api_key', 'access_key'] },
 ]
 
 /** Shannon 熵（bit/char） */
@@ -81,7 +85,9 @@ function entropyTarget(token: string): string {
 }
 
 function maskToken(t: string): string {
-  if (t.length <= 8) return '*'.repeat(t.length)
+  // M-12（安全复核 2026-11-29 P2）：<16 字符全遮蔽（原 9~15 字符保留首尾 4+4 = 暴露 8 字符，
+  // 对短 token 已过半）；≥16 维持首尾 4 保留（可用性——长值截断面不影响辨识）
+  if (t.length < 16) return '*'.repeat(t.length)
   return t.slice(0, 4) + '****' + t.slice(-4)
 }
 
