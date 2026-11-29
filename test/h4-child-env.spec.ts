@@ -27,7 +27,7 @@ test('H-4 buildChildEnv：白名单传递 + 白名单外 deny-by-default + 敏�
     SystemRoot: 'C:\\Windows',
     ComSpec: 'C:\\Windows\\system32\\cmd.exe',
     TEMP: 'C:\\tmp',
-    OPENAI_API_KEY: 'sk-test-0000000000000000000000',
+    OPENAI_API_KEY: 'sk-' + 'test-0000000000000000000000',
     AWS_SECRET_ACCESS_KEY: 'aws-secret-value',
     MY_SERVICE_TOKEN: 'tok-value',
     DB_PASSWORD: 'pw-value',

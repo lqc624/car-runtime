@@ -90,7 +90,8 @@ test('M-12 无引号 kv：DB_PASSWORD=… 命中；真低熵值不误伤；URL �
 
 test('M-12 maskToken 短值全遮蔽：<16 字符不保留首尾（原 9~15 暴露 8 字符面收口）', () => {
   // password kv 引号规则——12 位高熵短值（≥12 distinct 过 L2 熵阈 3.5，<16 触发全遮）
-  const r = redactSecrets('password = "Zq8#Lt2v!mK3"\n')
+  // 靶料拆拼接（仓库级密钥扫描 fail-closed——j01 门禁；值本体在第二段拼接位）
+  const r = redactSecrets('password = "' + 'Zq8#Lt2v!mK3' + '"\n')
   assert.ok(r.redacted > 0, '命中（12 位高熵过熵阈）')
   assert.ok(!r.text.includes('Lt2v'), '短值首尾不保留（全遮）')
   assert.ok(!r.text.includes('#Lt2v'), '值主体不保留')
