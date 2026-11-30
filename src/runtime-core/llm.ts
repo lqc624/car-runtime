@@ -501,10 +501,28 @@ export function createOpenAICompatAdapter(opts: OpenAICompatOptions): LlmAdapter
         }
         if (m.role === 'assistant' && m.content != null && typeof m.content === 'object' && 'toolCall' in (m.content as object)) {
           const tc = (m.content as { toolCall: { id: string; tool: string; args: unknown } }).toolCall
+          // 1.27.2（D-A2b）：openai 形 thinking 回传——DeepSeek 官方 enforce 契约（thinking 模式
+          // 历史 assistant(tool_calls) 消息必须带 reasoning_content 回传，HTTP 400 "The
+          // reasoning_content in the thinking mode must be passed back to the API"，2026-11-30
+          // 桌面真实使用实锤——T3 工具 12 续跑重试耗尽 turn 挂，主/子链三 turn 同因）。
+          // 1.22（D-A2）wire 捕获已落链 + chatStep 投影已随 toolCall 载荷透传 thinking
+          //（单块三元组 / blocks 数组双形态），本处对齐 toAnthropic（758 行）双形态解析：
+          // 依序拼 text 回传 reasoning_content；redacted 块跳过（anthropic 密文形态 openai
+          // 无对应语义——openai 形捕获链路本无 redacted，防御性兜底）；无 thinking = 键缺席
+          // 字节面不变（1.20 兼容线，D-T5 golden 不动）。
+          const th = (m.content as { thinking?: { text?: string; redacted?: boolean; blocks?: Array<{ text: string; redacted?: boolean }> } }).thinking
+          const reasoning = th
+            ? Array.isArray((th as { blocks?: unknown }).blocks)
+              ? (th as { blocks: Array<{ text: string; redacted?: boolean }> }).blocks.filter(b => !b.redacted).map(b => b.text).join('')
+              : th.redacted
+                ? ''
+                : (th.text ?? '')
+            : ''
           return {
             role: 'assistant',
             content: null,
             tool_calls: [{ id: tc.id, type: 'function', function: { name: tc.tool, arguments: JSON.stringify(tc.args ?? {}) } }],
+            ...(reasoning ? { reasoning_content: reasoning } : {}),
           }
         }
         return { role: m.role, content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content) }
