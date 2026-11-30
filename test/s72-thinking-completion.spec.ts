@@ -223,7 +223,10 @@ test('S74: 投影——单块三元组（1.21 形态 deepEqual）/ 多块 blocks
   }, '多块 = blocks 数组（按序、签名保真）')
   assert.ok(tc1.thinking && !(tc1.thinking as { text?: unknown }).text, '多块顶层 text 键缺席（D-B2 形态判据）')
   const tc2 = msgsM.find(m => (m as { toolCall?: { id?: string } }).toolCall?.id === 'tu-2') as { thinking?: unknown }
-  assert.equal(tc2.thinking, undefined, '首 toolCall 消费即清')
+  // 1.27.3（D-A2c）：重放不消费——兄弟 toolCall 重放同一 blocks 数组（消费即清废弃）
+  assert.deepEqual(tc2.thinking, {
+    blocks: [{ text: '块一', signature: 'sig-1=' }, { text: '块二', signature: 'sig-2=' }],
+  }, '兄弟 toolCall 重放同 blocks 数组（1.27.3 重放语义）')
 
   // 单块链：三元组形态与 1.21 逐字节同形
   const log1 = new SessionLog('S-s74-single')
@@ -241,7 +244,7 @@ test('S74: 投影——单块三元组（1.21 形态 deepEqual）/ 多块 blocks
   logB.append('user', 'user', 'T2', '打断')
   logB.append('model', 'toolCall', 'T2', { id: 'tu-4', tool: 'k', args: {} })
   const tc4 = logB.deriveMessages().find(m => (m as { toolCall?: { id?: string } }).toolCall?.id === 'tu-4') as { thinking?: unknown }
-  assert.equal(tc4.thinking, undefined, '跨 turn + user 隔断不投影')
+  assert.equal(tc4.thinking, undefined, '跨 turn + user 隔断不投影（纯壳占位收口在 chatStep 按 deepseek 模型族——1.27.3）')
 })
 
 // ==================== s75：toAnthropic 双形态消费（D-B3） ====================

@@ -474,7 +474,37 @@ export function createOpenAICompatAdapter(opts: OpenAICompatOptions): LlmAdapter
     ? { envVarCandidates: opts.credentialEnvVars, allowEnvFallback: true }
     : {}
 
-  const toOpenAI = (req: LlmRequest, apiKey: string) => ({
+  const toOpenAI = (req: LlmRequest, apiKey: string) => {
+    // 1.27.3（D-A2c）：parallel tool use 段折叠——一轮响应的 N 个 toolCall 在 openai wire 上
+    // 必须是【一条】assistant 消息（tool_calls 数组）+ 单条 reasoning_content（规范原生形态；
+    // DeepSeek/SiliconFlow v4 系流式响应本身就是 reasoning_content 一次 + tool_calls 数组多元素）。
+    // 投影层（chatStep 86-98）按事件粒度拆成 N 条独立消息、thinking 仅附加段首（log.ts 口径）
+    // ——v4 enforce 契约（实测 2026-11-30）要求每条 assistant(tool_calls) 消息都带
+    // reasoning_content，其余 N-1 条即违规（HTTP 400 "The reasoning_content in the thinking
+    // mode must be passed back to the API"）：T1-T5 五 turn 全部「首轮 200 → 续轮 400」
+    // 五连挂实锤；1.27.2 单点回传只救段首（29 条 tool_calls 仅 13 条带）未治本。
+    // 折叠规则：连续 assistant+toolCall 段合并为单条 content {toolCalls:[...], thinking?}
+    //（轮次边界必然被 user/toolResult 打断——工具环必须先回结果才能进下一轮，段=同轮安全）；
+    // thinking 取段内首个出现的（同轮共享同一段 reasoning_content）。单条段 wire 字节与
+    // 1.27.2 逐字节一致（D-T5 golden 兼容）；折叠仅在本函数内，req.messages 不改写、
+    // toAnthropic 消费面不受影响（anthropic 形网关实测可跑，合并登记后续批次）。
+    const tcShape = (c: unknown): c is { toolCall: { id: string; tool: string; args: unknown }; thinking?: unknown } =>
+      c != null && typeof c === 'object' && 'toolCall' in (c as object)
+    const wireMessages: Array<{ role: 'system' | 'user' | 'assistant' | 'toolResult'; content: unknown }> = []
+    for (const m of req.messages) {
+      const prev = wireMessages[wireMessages.length - 1]
+      if (m.role === 'assistant' && tcShape(m.content) && prev && prev.role === 'assistant' && tcShape(prev.content)) {
+        const pc = prev.content as { toolCall?: { id: string; tool: string; args: unknown }; toolCalls?: Array<{ id: string; tool: string; args: unknown }>; thinking?: unknown }
+        const mc = m.content as { toolCall: { id: string; tool: string; args: unknown }; thinking?: unknown }
+        const calls = pc.toolCalls ?? [pc.toolCall!]
+        calls.push(mc.toolCall)
+        const th = pc.thinking ?? mc.thinking
+        prev.content = { toolCalls: calls, ...(th !== undefined ? { thinking: th } : {}) }
+      } else {
+        wireMessages.push({ role: m.role, content: m.content })
+      }
+    }
+    return {
     // 1.4-BUG-1：method: 'POST' 缺失——M8 最小实现潜伏缺陷（注入式 fetch 的单测忽略 method，
     // 真 undici 对 GET+body 直接拒绝）；car run 真路径接线时暴露（生产调用点核查产出）
     method: 'POST' as const,
@@ -494,22 +524,21 @@ export function createOpenAICompatAdapter(opts: OpenAICompatOptions): LlmAdapter
       // 回退方案（baseUrl 白名单）登记可回退项——不支持网关走缺失口径（禁估算补造）
       stream_options: { include_usage: true },
       ...(req.maxTokens != null ? { max_tokens: req.maxTokens } : {}),
-      messages: req.messages.map(m => {
+      messages: wireMessages.map(m => {
         if (m.role === 'toolResult') {
           const p = m.content as { id?: string; result?: unknown; error?: string }
           return { role: 'tool', tool_call_id: p?.id, content: p?.error ?? JSON.stringify(p?.result ?? null) }
         }
-        if (m.role === 'assistant' && m.content != null && typeof m.content === 'object' && 'toolCall' in (m.content as object)) {
-          const tc = (m.content as { toolCall: { id: string; tool: string; args: unknown } }).toolCall
+        if (m.role === 'assistant' && m.content != null && typeof m.content === 'object' && ('toolCall' in (m.content as object) || 'toolCalls' in (m.content as object))) {
+          // 1.27.3：toolCalls 复数（折叠段产物）兼容 toolCall 单数（外部直调 adapter / 1.27.2 形态）
+          const c = m.content as { toolCall?: { id: string; tool: string; args: unknown }; toolCalls?: Array<{ id: string; tool: string; args: unknown }> }
+          const calls = c.toolCalls ?? [c.toolCall!]
           // 1.27.2（D-A2b）：openai 形 thinking 回传——DeepSeek 官方 enforce 契约（thinking 模式
-          // 历史 assistant(tool_calls) 消息必须带 reasoning_content 回传，HTTP 400 "The
-          // reasoning_content in the thinking mode must be passed back to the API"，2026-11-30
-          // 桌面真实使用实锤——T3 工具 12 续跑重试耗尽 turn 挂，主/子链三 turn 同因）。
-          // 1.22（D-A2）wire 捕获已落链 + chatStep 投影已随 toolCall 载荷透传 thinking
-          //（单块三元组 / blocks 数组双形态），本处对齐 toAnthropic（758 行）双形态解析：
-          // 依序拼 text 回传 reasoning_content；redacted 块跳过（anthropic 密文形态 openai
-          // 无对应语义——openai 形捕获链路本无 redacted，防御性兜底）；无 thinking = 键缺席
-          // 字节面不变（1.20 兼容线，D-T5 golden 不动）。
+          // 历史 assistant(tool_calls) 消息必须带 reasoning_content 回传）。1.22（D-A2）wire 捕获
+          // 已落链 + chatStep 投影已随 toolCall 载荷透传 thinking（单块三元组 / blocks 数组双形态），
+          // 本处对齐 toAnthropic（758 行）双形态解析：依序拼 text 回传 reasoning_content；
+          // redacted 块跳过（anthropic 密文形态 openai 无对应语义——openai 形捕获链路本无
+          // redacted，防御性兜底）；无 thinking = 键缺席字节面不变（1.20 兼容线，D-T5 golden 不动）。
           const th = (m.content as { thinking?: { text?: string; redacted?: boolean; blocks?: Array<{ text: string; redacted?: boolean }> } }).thinking
           const reasoning = th
             ? Array.isArray((th as { blocks?: unknown }).blocks)
@@ -521,7 +550,7 @@ export function createOpenAICompatAdapter(opts: OpenAICompatOptions): LlmAdapter
           return {
             role: 'assistant',
             content: null,
-            tool_calls: [{ id: tc.id, type: 'function', function: { name: tc.tool, arguments: JSON.stringify(tc.args ?? {}) } }],
+            tool_calls: calls.map(tc => ({ id: tc.id, type: 'function', function: { name: tc.tool, arguments: JSON.stringify(tc.args ?? {}) } })),
             ...(reasoning ? { reasoning_content: reasoning } : {}),
           }
         }
@@ -530,7 +559,8 @@ export function createOpenAICompatAdapter(opts: OpenAICompatOptions): LlmAdapter
       // declaredSideEffect 不出站：权限面只进权限门（§3.2.M8.3 字段表约束方向）
       ...(req.tools.length ? { tools: req.tools.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } })) } : {}),
     }),
-  })
+    }
+  }
 
   return {
     id,
@@ -730,11 +760,16 @@ function toAnthropic(req: LlmRequest, apiKey: string, cache: { rolling: boolean;
   //  - 紧邻前驱为 assistant 纯文本消息 → 弹回合并为 [thinking?, text, tool_use…]；
   //  - 无相邻文本的 toolCall 消息形态不变（[thinking?, tool_use]）——非工具环链逐字节兼容（D-T5）。
   let pendingTu: { toolCalls: Array<{ type: 'tool_use'; id: string; name: string; input: unknown }>; thinkingBlocks?: Array<Record<string, unknown>> } | null = null
+  // 1.27.3（D-A2c）：兄弟去重指纹——投影层 thinking 重放（同 turn 每 toolCall 附加同轮块）后，
+  // anthropic 形保持 1.21.1 过审形态（每轮响应单条 [thinking?, tu…]）：同轮兄弟 tc 的重放块
+  // 与上一条已出站的完全一致 → 跳过前置（重复块会被签名校验侧视为畸形）。新轮块不同 → 正常前置。
+  let lastFlushedThinkingKey: string | null = null
   const flushTu = () => {
     if (!pendingTu) return
     const prev = turns[turns.length - 1]
     const { thinkingBlocks, toolCalls } = pendingTu
     const th = thinkingBlocks ?? []
+    if (th.length) lastFlushedThinkingKey = JSON.stringify(th)
     if (prev && prev.role === 'assistant' && typeof prev.content === 'string') {
       turns.pop()
       turns.push({ role: 'assistant', content: [...th, { type: 'text', text: prev.content }, ...toolCalls] })
@@ -793,6 +828,10 @@ function toAnthropic(req: LlmRequest, apiKey: string, cache: { rolling: boolean;
             : { type: 'thinking', thinking: th.text, ...(th.signature ? { signature: th.signature } : {}) },
         )
       }
+      // 1.27.3：同轮重放兄弟去重——thinkingBlocks 与上一条已出站完全一致 → 跳过前置
+      //（anthropic 形 wire 与 1.27.2 逐字节一致；openai 形不受此影响——reasoning_content 全量回传）
+      const thKey = thinkingBlocks.length ? JSON.stringify(thinkingBlocks) : null
+      if (thKey !== null && thKey === lastFlushedThinkingKey) thinkingBlocks.length = 0
       if (!pendingTu) pendingTu = { toolCalls: [], ...(thinkingBlocks.length ? { thinkingBlocks } : {}) }
       pendingTu.toolCalls.push({ type: 'tool_use', id: tc.id, name: tc.tool, input: tc.args ?? {} })
       continue

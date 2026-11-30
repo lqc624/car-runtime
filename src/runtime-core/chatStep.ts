@@ -97,6 +97,22 @@ export async function chatStep(opts: ChatStepOptions): Promise<ChatStepResult> {
       : m.content,
   }))
 
+  // 1.27.3（D-A2c）：deepseek 系纯壳占位——v4-flash 自适应思考（部分轮无 reasoning 输出，
+  // usage output=42 实证）但 enforce 网关不分轮（T1-T5 间歇性 400：每 turn 首条 thinking 之前
+  // 的 toolCall 消息 wire 上无 reasoning_content → HTTP 400 同文）。投影注入语义真实的显式
+  // 声明（非伪造 provider 内容——模型确实无思考，占位文本是「缺席显式化」；社区实证网关校验
+  // 只查 reasoning 在场性，null/空串仍 400 而非空占位可过）。**按模型族收口**：deepseek 系
+  // 才注入——其他 anthropic/openai 网关（尤其 Claude 官方对无签名 thinking 块敏感）保持
+  // 1.20 wire 字节不变（D-T5 兼容线，S33 golden 原样）。
+  if (/deepseek/i.test(model)) {
+    for (const m of messages) {
+      const c = m.content as { toolCall?: unknown; thinking?: unknown } | unknown
+      if (m.role === 'assistant' && c != null && typeof c === 'object' && 'toolCall' in (c as object) && (c as { thinking?: unknown }).thinking === undefined) {
+        ;(c as { thinking?: unknown }).thinking = { text: '（此轮模型未输出思考内容，直接发起工具调用）' }
+      }
+    }
+  }
+
   // 4. 流式消费（3. 凭据解析在适配器首块前，A080001 由此传播）
   const redactor = new StreamRedactor()
   let text = ''

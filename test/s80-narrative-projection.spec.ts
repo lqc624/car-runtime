@@ -59,5 +59,7 @@ test('S80-4 对象 system 仍隔断跨叙事 thinking 附加（1.22 隔断语义
   log.append('plugin', 'toolResult', 'T1', { id: 'c1', result: {} })
   const msgs = log.deriveMessages()
   const tc = msgs.find((m) => m.toolCall)!
+  // 1.27.3：隔断语义不变（跨叙事真 thinking 不附加）；纯壳占位收口在 chatStep 按 deepseek
+  // 模型族注入（deriveMessages 保持 1.20 形态——D-T5 兼容线，S33 golden 原样）
   assert.equal(tc.thinking, undefined, '对象 system 隔断后 thinking 不附加（1.22 口径）')
 })

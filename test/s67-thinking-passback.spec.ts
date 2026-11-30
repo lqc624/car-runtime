@@ -184,7 +184,8 @@ test('S69: deriveMessages——同 turn thinking 附加首个 toolCall；多 too
   const tc2 = msgs.find(m => (m as { toolCall?: { id?: string } }).toolCall?.id === 'tu-2') as { thinking?: unknown }
   assert.ok(tc1, 'tu-1 投影在场')
   assert.deepEqual(tc1.thinking, { text: 'think-A', signature: 'sig-1' }, '首个 toolCall 附加 thinking 三元组')
-  assert.equal(tc2.thinking, undefined, '多 toolCall 单块消费（首条附加后清）')
+  // 1.27.3（D-A2c）：重放不消费——同 turn 兄弟 toolCall 重放同一块（v4 enforce 每条都要带）
+  assert.deepEqual(tc2.thinking, { text: 'think-A', signature: 'sig-1' }, '多 toolCall 重放同块（1.27.3 重放语义，消费即清废弃）')
   assert.ok(!msgs.some(m => (m as { content?: unknown }).content === 'think-B'), 'standalone thinking 不单独成消息（T2 无 toolCall）')
 
   // N1：快照断言跨 thinking 事件自洽（投影纯函数）
@@ -349,8 +350,9 @@ test('S71: E2E——enforce 契约假网关：续轮缺 thinking → 400 tokenhu
     assert.equal(sawMissingThinking400, false, 'thinking 回传在场——契约未触发 400')
     assert.equal(log.events.filter(e => e.kind === 'thinking').length, 1, '仅 T1 落一条 thinking 事件')
 
-    // 反向复现（R-TOKENHUB-1 原始缺陷形态）：1.20 时代链形态（无 thinking 事件、toolCall/toolResult
-    // 照落——1.20 chatStep 不落 thinking，此处手工摆链等价）→ 续轮 400
+    // 反向复现（R-TOKENHUB-1 原始缺陷形态）：1.20 时代链形态（无 thinking 事件）→ 续轮 400。
+    // 1.27.3 占位收口在 chatStep 按 deepseek 模型族——本测试 model='m' 非 deepseek → 占位不注入，
+    // 原始 400 形态保持可复现（deepseek 族占位兜底由 S86 系列覆盖）.
     const log2 = new SessionLog('S-s71-neg')
     log2.append('user', 'user', 'T1', '帮我查')
     log2.append('model', 'toolCall', 'T1', { id: 'toolu_e2e', tool: 'echo_tool', args: { v: 1 } })
@@ -362,7 +364,7 @@ test('S71: E2E——enforce 契约假网关：续轮缺 thinking → 400 tokenhu
         const msg = e instanceof Error ? e.message : String(e)
         return msg.includes('400') && msg.includes('reasoning_content')
       },
-      '缺 thinking 回传 → 假网关 400 → providerUnreachable（R-TOKENHUB-1 复现）',
+      '缺 thinking 回传 → 假网关 400 → providerUnreachable（R-TOKENHUB-1 复现；model 非 deepseek 故占位不注入）',
     )
     assert.equal(sawMissingThinking400, true, '反向场景确实触发了网关 400')
   } finally {

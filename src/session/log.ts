@@ -155,13 +155,26 @@ export class SessionLog {
     // （N1 快照自洽）。
     let pendingThinkingTurn: string | null = null
     let pendingBlocks: Array<{ text: string; signature?: string; redacted?: boolean }> = []
+    // 1.27.3（D-A2c）：thinking 重放扩展——「首 toolCall 消费即清」→「同 turn 每 toolCall 重放」。
+    // v4 系 enforce 契约（实测 2026-11-30）要求每条 assistant(tool_calls) 消息都带 reasoning_content：
+    // parallel tool use 一轮响应 = 1 段 thinking + N 个 toolCall 事件，消费即清使兄弟调用投影后
+    // 无 thinking → wire 无 reasoning_content → HTTP 400（T1-T5 五 turn 全部「首轮 200 → 续轮 400」
+    // 五连挂，1.27.2 单点回传只救首条 13/29）。重放边界 = 163 行既有隔断（跨 turn/user/system）+
+    // 新 thinking 事件（非连续 thinking = 新响应轮——一轮响应内多块连续落链，1.22 D-B2 多块聚合
+    // 依赖连续性）。消费不清空对 anthropic 形的 wire 形态由 toAnthropic 兄弟去重保持（1.27.3，
+    // llm.ts——anthropic 形 1.21.1 过审形态逐字节不变）。
+    let lastEventKind: string | null = null
     for (const e of projected) {
+      const prevKind = lastEventKind
+      lastEventKind = e.kind
       // 1.24-W2（D-W2-1）：settlement 回执不投影（model_visible=0 同 usage 纪律——结算凭据是
       // 审计面事实非模型上下文；system kind 语义位但 payload.type 判别排除，先于 thinking
       // 隔断检查，杜绝任何投影面影响；无 settlement 链投影逐字节不变）
       if (e.kind === 'system' && (e.payload as { type?: unknown } | null)?.type === 'settlement') continue
       if (pendingBlocks.length && (e.turnId !== pendingThinkingTurn || e.kind === 'user' || e.kind === 'system')) pendingBlocks = []
       if (e.kind === 'thinking') {
+        // 1.27.3：非连续 thinking = 新响应轮——上一轮块重置（同轮多块聚合不破：块间无他事件）
+        if (prevKind !== 'thinking') pendingBlocks = []
         const p = typeof e.payload === 'string' ? e.payload : ''
         if (p.length || e.meta?.redacted === true) {
           pendingThinkingTurn = e.turnId
@@ -188,6 +201,11 @@ export class SessionLog {
       else if (e.kind === 'assistant') out.push({ role: 'assistant', content: e.payload })
       else if (e.kind === 'toolCall') {
         const msg: { role: string; [k: string]: unknown } = { role: 'assistant', toolCall: e.payload }
+        // 1.27.3（D-A2c）：重放不消费——同 turn 每个 toolCall 消息都附加同轮 thinking
+        //（v4 系 enforce：每条 assistant(tool_calls) wire 消息都必须带 reasoning_content；
+        // 「消费即清」旧口径只救段首、兄弟调用 400——T1-T5 五连挂根因）。单块重放形态
+        // 与首条逐字节一致；多块重放 blocks 数组同对象引用（消费方只读）。轮次边界 =
+        // 163 行隔断 + 非连续 thinking 重置（新响应轮），同 turn 内 pendingBlocks 存续重放。
         if (pendingBlocks.length === 1) {
           const b = pendingBlocks[0]!
           msg.thinking = {
@@ -195,11 +213,12 @@ export class SessionLog {
             ...(b.signature ? { signature: b.signature } : {}),
             ...(b.redacted ? { redacted: true } : {}),
           }
-          pendingBlocks = [] // 首 toolCall 消费即清——同 turn 多 toolCall = 同一原始消息，单块重放
         } else if (pendingBlocks.length > 1) {
           msg.thinking = { blocks: pendingBlocks } // 1.22（D-B2）：多块形态（provider 原始多块回复的按序重放）
-          pendingBlocks = []
         }
+        // 1.27.3 纯壳场景（无 thinking 可重放）不在投影层兜底——占位注入按模型族在 chatStep
+        // 收口（deepseek 系 enforce 网关专用；其他 anthropic 网关——尤其 Claude 官方对无签名
+        // thinking 块敏感——保持 1.20 wire 字节不变，D-T5 兼容线不破，S33 golden 原样）。
         out.push(msg)
       }
       else if (e.kind === 'toolResult') {
