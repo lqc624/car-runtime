@@ -59,6 +59,8 @@ const record = (stage: string, gate: string, ok: boolean, detail = '', dryRun = 
     return /\/src\/security\/secrets(\.ts|-baseline\.ts)$/.test(n)
       || /\/test\/s7(b-baseline)?\.spec\.ts$/.test(n)
       || /\/scripts\/secrets-baseline\.ts$/.test(n)
+      // 1.27.4：脱敏回归夹具（仿真密钥串本身即测试对象——遮蔽断言的输入，非真实凭据）
+      || /\/test\/(h4-child-env|p2-hardening)\.spec\.ts$/.test(n)
   }
   let hits = 0
   let scanned = 0
