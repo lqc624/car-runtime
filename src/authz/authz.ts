@@ -107,12 +107,18 @@ export class AuthzService {
     const cached = this.#decisions.get(req.authorizationId)
     if (cached) return cached // 幂等：同 id 返回同一决策（防重放不一致）
     let raw: boolean | { approve: boolean; note?: string }
+    // 1.27.4（S-02 配套 / 2026-12-04 交互复核）：竞速落定即清计时器（不再悬挂至超时点——
+    // 每次人审泄漏一个存活 120s 定时器）；超时赢时 approve 回调不在此终结（内核无取消通道），
+    // 终结职责在宿主侧镜像超时（同源 timeoutMs 的 waiter 注册表原子 settle——迟到响应
+    // alreadySettled，grant 副作用只认链上 APPROVED）。
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
       raw = await Promise.race([
         approve(req),
-        new Promise<false>(resolve => setTimeout(() => resolve(false), this.#timeoutMs)),
+        new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), this.#timeoutMs) }),
       ])
     } catch { raw = false }
+    finally { if (timer !== undefined) clearTimeout(timer) }
     // 归一（1.25.1 D-V12-1）：boolean = 既有形态（含超时竞速 false——EXPIRED 无附注）；
     // 对象 = 用户实答（附注可落）；对象缺布尔 approve = fail-visible 决策不落链
     let approved: boolean

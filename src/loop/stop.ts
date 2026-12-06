@@ -242,6 +242,15 @@ export async function runTurn(opts: {
         (def.declaredSideEffect === 'write' || (preset.authorizeAll === true && preset.mode === 'confirm'))
       if (gated) {
         const granted = preset.mode === 'confirm' ? await (preset.authorize?.(call) ?? Promise.resolve(false)) : false
+        // 1.27.4（S-01 / 2026-12-04 交互复核）：授权等待跨越停止边界的二次取消检查——authorize
+        // 返回（含已批准）后、决策留痕与派发前 signal 可能已翻转；此时批准不派发（否则副作用
+        // 与用户停止意图相反——复核复现 abort-then-approve 落盘实锤）。补成对 aborted-before-dispatch
+        // 结果（toolCall 已在链，日志无缺口）；denies 不计（取消 ≠ 拒绝——blockOnDeny/G8 不得把
+        // 停止记成 blocked），回合交主循环 aborted 收口。已派发在途副作用不在此承诺（settlement 如实呈现）。
+        if (signal?.aborted) {
+          log.append('runtime', 'toolResult', turnId, { id: call.id, error: 'aborted-before-dispatch' })
+          continue
+        }
         log.append('runtime', 'toolResult', turnId, { id: call.id, error: 'authorization-denied', granted, mode: preset.mode })
         if (!granted) { denies++; continue }
       }
