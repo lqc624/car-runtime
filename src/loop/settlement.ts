@@ -9,9 +9,11 @@
  *  - 产出点仅两处：runTurn closeTurn（turnEnd 之前——turnEnd 保持终止标记语义）与
  *    recoverInterrupted 补记（部分链对账）；authz 台账 turnEnd 与 facade sessionStop 不经
  *    closeTurn、不触发（D-W2-2 登记）
- *  - 事实源 = 链（非运行时状态）：两本账按链上 toolCall/toolResult payload.id 对账；
+ *  - 事实源 = 链（非运行时状态）：两本账按**调用代次**对账（1.27.4 / S-08：toolCall 开启代次、
+ *    toolResult 归入其之前最近的同 id 调用——投影 / 恢复 / 压缩同一配对规则 session/toolPairing）；
  *    permissionDenialCount = toolResult error:'authorization-denied' 且 granted===false；
- *    hasUnknownOutcomes = 无配对 toolResult 或配对结果 recovered:true（副作用状态未知显式记账）；
+ *    hasUnknownOutcomes = 无终局记录（授权通过留痕不是结果）或终局记录 recovered:true
+ *    （副作用状态未知显式记账）；
  *    bounded = aborted-before-dispatch 补记形态在链（取消落在派发边界，未打断在途执行）
  *  - 字段 CAR 化：outcome 由 reason 映射（complete|interrupted|failed）；failureKind = 1.23
  *    meta.kind 诚实缺键；assistantSeq 代 Qwen assistantMessageUuid；Qwen nextMaxOutputTokens
@@ -22,6 +24,7 @@
  *  - 链量纪律（R-W2）：定长小 payload——账本数组 cap 64 + truncated 标记；内容类信息不进链
  */
 import type { SessionLog } from '../session/log.ts'
+import { pairToolCalls } from '../session/toolPairing.ts'
 
 export type SettlementOutcome = 'complete' | 'interrupted' | 'failed'
 
@@ -55,9 +58,8 @@ export function appendSettlement(
   const reason = typeof meta.reason === 'string' ? meta.reason : 'error'
   const kind = typeof meta.kind === 'string' ? meta.kind : undefined
 
-  // 单次链扫描：两本账 + 拒绝计数 + unknown/bounded 事实 + requestSent 事实 + assistantSeq
+  // 单次链扫描：声明账 + 拒绝计数 + bounded 事实 + requestSent 事实 + assistantSeq
   const declared: string[] = []
-  const resultById = new Map<string, Record<string, unknown>>()
   let denialCount = 0
   let bounded = false
   let usageRequests = 0
@@ -69,7 +71,6 @@ export function appendSettlement(
       if (typeof p.id === 'string') declared.push(p.id)
     } else if (e.kind === 'toolResult') {
       if (typeof p.id === 'string') {
-        resultById.set(p.id, p) // 1.6-S1 last-wins 同款口径
         if (p.error === 'authorization-denied' && p.granted === false) denialCount++
         if (p.error === 'aborted-before-dispatch') bounded = true
       }
@@ -79,11 +80,21 @@ export function appendSettlement(
       assistantSeq = e.seq
     }
   }
-  const dispatched = [...resultById.keys()]
-  const unknownIds = declared.filter((id) => {
-    const res = resultById.get(id)
-    return !res || res.recovered === true
-  })
+  // 1.27.4（S-08）：两本账按**调用代次**对账（session/toolPairing——与投影 / 恢复 / 压缩同一规则）。
+  // 「已派发账」= 有终局记录的调用（拒绝留痕 / 未派发补记 / recovered 合成结果同样是账面配对——
+  // 日志无缺口红线的两本账齐语义不变）。授权通过留痕不是终局记录：仅有留痕（批准后出结果前
+  // 崩溃）的调用 = 未配对 → 结果不明（此前被当成结果，漏标）。同 id 回合内多代次各自记账
+  // （此前按 id 合并——后一代无结果时被前一代的结果遮住）。
+  const pairing = pairToolCalls(log.events)
+  const dispatched: string[] = []
+  const unknownIds: string[] = []
+  for (const e of log.events) {
+    if (e.turnId !== turnId || e.kind !== 'toolCall') continue
+    const g = pairing.byCallSeq.get(e.seq)
+    if (!g) continue
+    if (g.final) dispatched.push(g.id)
+    if (!g.final || ((g.final.payload as Record<string, unknown> | null)?.recovered === true)) unknownIds.push(g.id)
+  }
   const cap = (arr: string[]) => (arr.length > SETTLEMENT_LEDGER_CAP ? arr.slice(0, SETTLEMENT_LEDGER_CAP) : arr)
   const ledgerTruncated = declared.length > SETTLEMENT_LEDGER_CAP || dispatched.length > SETTLEMENT_LEDGER_CAP
 

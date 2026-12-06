@@ -5,6 +5,8 @@
  *  - decideByUser 人审回调对象形态 { approve, note } → 决策事件 payload +note 落链
  *    （批准/拒绝两档皆可带——单事件完整审计面）
  *  - boolean 形态字节兼容（无 note 事件零变化——payload 四键不增）+ 超时 EXPIRED 无附注
+ *  - 1.27.4（S-09）：tagged race——用户显式拒绝 = DENIED/user（拒绝理由可溯），真超时与回调
+ *    reject（宿主镜像超时/取消短路）= EXPIRED/timeout；旧链 EXPIRED 原样可读（读侧兼容）
  *  - 幂等缓存含 note（同 id 重放返回同一决策对象）
  *  - 坏形态 fail-visible：对象缺布尔 approve / note 非串空串 → CAR-E-AUTHZ-NOTE 且决策不落链
  *  - seam 45 零加法（AuthzDecision +note 可选——类型面演化随类出面，运行时符号不变）
@@ -31,17 +33,26 @@ test('S83-1 对象形态：附注随决策事件 payload 落链（批准档）',
   assert.equal((ev!.meta as Record<string, unknown>)['reason'], 'user approved within timeout', 'reason 硬编码不动')
 })
 
-test('S83-2 对象形态拒绝档：附注同样落链（拒绝理由可溯）', async () => {
+test('S83-2 对象形态拒绝档：附注同样落链（1.27.4 S-09 起用户显式拒绝 = DENIED/user）', async () => {
   const log = new SessionLog()
   const authz = new AuthzService({ log, timeoutMs: 500 })
   const d = await authz.decideByUser(
     { ...REQ, authorizationId: 'A-s83-2' },
     async () => ({ approve: false, note: '该路径在白名单外，先补规则' }),
   )
-  assert.equal(d.decision, 'EXPIRED')
+  assert.equal(d.decision, 'DENIED', '用户显式拒绝 = DENIED（旧形态 EXPIRED——公开语义变更已登记）')
+  assert.equal(d.decidedBy, 'user', '拒绝也是用户实答（旧形态 timeout）')
+  assert.equal(d.reason, 'user denied within timeout')
   assert.equal(d.note, '该路径在白名单外，先补规则', '拒绝档附注落决策对象')
   const ev = log.events.find((e) => e.turnId === 'authz:A-s83-2')
-  assert.equal((ev!.payload as Record<string, unknown>)['note'], '该路径在白名单外，先补规则')
+  const p = ev!.payload as Record<string, unknown>
+  assert.equal(p['decision'], 'DENIED')
+  assert.equal(p['decidedBy'], 'user')
+  assert.equal(p['note'], '该路径在白名单外，先补规则')
+  // boolean 形态 false = 用户实答拒绝——同一语义（回调即实答通道；与计时器到点分开）
+  const d2 = await authz.decideByUser({ ...REQ, authorizationId: 'A-s83-2b' }, async () => false)
+  assert.equal(d2.decision, 'DENIED')
+  assert.equal(d2.decidedBy, 'user')
 })
 
 test('S83-3 boolean 形态字节兼容 + 超时无附注', async () => {
@@ -81,4 +92,53 @@ test('S83-4 幂等缓存含 note + 坏形态 fail-visible 决策不落链', asyn
     /CAR-E-AUTHZ-NOTE: 决策附注非法/,
   )
   assert.equal(log.events.filter((e) => String(e.turnId).startsWith('authz:A-s83-6') || String(e.turnId).startsWith('authz:A-s83-7') || String(e.turnId).startsWith('authz:A-s83-8')).length, 0, '坏形态决策不落链（fail-visible）')
+})
+
+test('S83-5 tagged race（1.27.4 S-09）：实答拒绝 / 真超时 / 回调 reject 三路在链上可区分', async () => {
+  const log = new SessionLog()
+  const authz = new AuthzService({ log, timeoutMs: 200 })
+  // ① 用户在超时窗口内实答拒绝（竞速 user tag 胜出——非计时器）
+  const deny = await authz.decideByUser({ ...REQ, authorizationId: 'A-s83-9' }, () => new Promise<false>((r) => setTimeout(() => r(false), 20)))
+  assert.equal(deny.decision, 'DENIED')
+  assert.equal(deny.decidedBy, 'user')
+  // ② 真超时（回调永不落定——计时器 tag 胜出）
+  const expired = await authz.decideByUser({ ...REQ, authorizationId: 'A-s83-10' }, () => new Promise<false>(() => {}))
+  assert.equal(expired.decision, 'EXPIRED')
+  assert.equal(expired.decidedBy, 'timeout')
+  assert.equal(expired.reason, 'approval timeout after 200ms (default-deny)')
+  // ③ 回调 reject = 宿主镜像超时/取消短路（内核 catch → EXPIRED/timeout 字节不变，不冒充用户拒绝）
+  const rejected = await authz.decideByUser({ ...REQ, authorizationId: 'A-s83-11' }, async () => {
+    throw new Error('CAR-E-DESKTOP-AUTHZ-SHORTCIRCUIT: timeout')
+  })
+  assert.equal(rejected.decision, 'EXPIRED')
+  assert.equal(rejected.decidedBy, 'timeout')
+  const payloadOf = (id: string) => (log.events.find((e) => e.turnId === `authz:${id}`)!.payload as Record<string, unknown>)
+  assert.equal(payloadOf('A-s83-9')['decision'], 'DENIED')
+  assert.equal(payloadOf('A-s83-10')['decision'], 'EXPIRED')
+  assert.equal(payloadOf('A-s83-11')['decision'], 'EXPIRED')
+})
+
+test('S83-6 旧链读侧兼容（1.27.4 S-09）：旧形 EXPIRED 事件原样保留，新实答拒绝同链 DENIED', async () => {
+  // 旧链形态（1.27.4 前）：用户拒绝也落 EXPIRED/timeout——append-only 不改写，读侧原样可读
+  const oldEvent = {
+    seq: 0,
+    ts: 1000,
+    actor: 'runtime',
+    kind: 'turnEnd',
+    turnId: 'authz:A-old-1',
+    payload: { authorizationId: 'A-old-1', decision: 'EXPIRED', decidedBy: 'timeout', degraded: false },
+    meta: { reason: 'approval timeout after 120000ms (default-deny)' },
+    prevHash: '',
+    hash: 'old',
+  } as never
+  const log = SessionLog.fromEvents('s83-old-chain', [oldEvent])
+  const authz = new AuthzService({ log, timeoutMs: 500 })
+  const d = await authz.decideByUser({ ...REQ, authorizationId: 'A-new-1' }, async () => false)
+  assert.equal(d.decision, 'DENIED', '新链新实答 = DENIED/user（旧事件不迁移不改写）')
+  const old = log.events.find((e) => e.turnId === 'authz:A-old-1')!
+  assert.equal((old.payload as Record<string, unknown>)['decision'], 'EXPIRED', '旧链 EXPIRED 原样保留')
+  assert.equal((old.payload as Record<string, unknown>)['decidedBy'], 'timeout')
+  assert.equal(log.events.filter((e) => e.turnId === 'authz:A-old-1').length, 1, '旧事件不被新语义触碰')
+  const fresh = log.events.find((e) => e.turnId === 'authz:A-new-1')!
+  assert.equal((fresh.payload as Record<string, unknown>)['decision'], 'DENIED')
 })

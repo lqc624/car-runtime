@@ -21,6 +21,7 @@
  *    （runTurn 之间调用，内核不改 runTurn 语义）。
  */
 import type { SessionEvent, SessionLog } from './log.ts'
+import { pairToolCalls } from './toolPairing.ts'
 
 export interface CompactionConfig {
   /** 缺省 false = 行为零变化（1.13 兼容线） */
@@ -112,24 +113,17 @@ export function planCompaction(log: SessionLog, protectLastTurns = 4): Compactio
   }
 
   // toolPairIntegrity：边界落在配对中间 → 回退到 toolCall（成对整体移出），循环至不动点
+  // 1.27.4（S-08）：配对按调用代次（session/toolPairing——与投影 / 恢复 / 结算同一规则）：
+  // 保护段里的结果只认它所属的那一代调用——同 id 前一代（结果已在折叠区间内）不再误触发回退，
+  // 同 id 后一代的调用也不替前一代「认领」结果
+  const pairing = pairToolCalls(events)
   for (let guard = 0; guard < 1000; guard++) {
-    const callIds = new Map<string, number>() // id → call seq（区间内）
-    for (let i = lowerBound; i < protectStart; i++) {
-      const e = events[i]!
-      if (e.kind === 'toolCall') {
-        const id = (e.payload as { id?: unknown } | null)?.id
-        if (typeof id === 'string') callIds.set(id, e.seq)
-      }
-    }
     let earliestCallSeq: number | undefined
-    for (let i = protectStart; i < events.length; i++) {
-      const e = events[i]!
-      if (e.kind !== 'toolResult') continue
-      const id = (e.payload as { id?: unknown } | null)?.id
-      if (typeof id === 'string' && callIds.has(id)) {
-        const callSeq = callIds.get(id)!
-        if (earliestCallSeq === undefined || callSeq < earliestCallSeq) earliestCallSeq = callSeq
-      }
+    for (const g of pairing.generations) {
+      const callSeq = g.call.seq
+      if (callSeq < lowerBound || callSeq >= protectStart) continue // 调用不在候选折叠区间
+      if (!g.results.some((r) => r.seq >= protectStart)) continue // 该代次的结果不在保护段
+      if (earliestCallSeq === undefined || callSeq < earliestCallSeq) earliestCallSeq = callSeq
     }
     if (earliestCallSeq === undefined) break // 无破裂配对——边界成立
     protectStart = earliestCallSeq // 成对整体移出

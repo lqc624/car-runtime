@@ -10,6 +10,7 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { decodeLogBuffer, splitJsonlLines } from './format.ts'
+import { pairToolCalls } from './toolPairing.ts'
 
 export type EventKind = 'user' | 'assistant' | 'toolCall' | 'toolResult' | 'turnEnd' | 'goalUpdate' | 'hostRaw' | 'fork' | 'system' | 'usage' | 'compact' | 'routing' | 'memory' | 'thinking' // M3-S11 加法扩展：多宿主归一化降级通道（pattern 未命中留痕，零静默）；M5-DEC4 加法扩展：跨宿主 fork 标记事件；1.4-S2 加法扩展：system prompt 落链（§3.5.5：新模型可见输入 = 新事件类型）；1.11-S2 加法扩展：usage 计量事实（D-33，actor='runtime'、model_visible=0 不进模型消息流，deriveMessages 不投影）；六值 TurnEndReason 不变；1.14-S2 加法扩展（K-MP-2 / D-40）：历史压缩事件（actor='runtime'，append-only 只追加——payload={summary, compactedUpTo, ...}，投影按 compactedUpTo 前缀折叠为摘要，原事件链不改写）；1.14-S4 加法扩展（K-POOL-1 / D-42）：模型池路由决策（actor='runtime'，payload.type='decide'，selected/reason/retries/attempts——禁静默换模型；model_visible=0 不进模型消息流，deriveMessages 不投影——同 usage 纪律）；1.15-S1 加法扩展（K-MEM-1 / D-46）：白盒记忆操作事件（actor='user' 宿主代理用户操作，turnId='memory' 会话级标识同 'compaction' 先例，payload.type='write'|'edit'|'delete'|'rollback'——审计链同源差异化面，链即版本库〔rollback 恢复数据源=链上 payload.before/after 全文〕；model_visible=0 不进模型消息流——记忆注入走宿主装配层 system ctx 行，deriveMessages 不投影）；1.21 加法扩展（R-TOKENHUB-1 / D-T2）：thinking 事件（actor='model'，payload=thinking 原文禁改写，meta={signature?, redacted?, secretsRedacted?}——先于 assistant/toolCall 落链；投影 = 同 turn 首个 toolCall 消息附加回传（工具环 reasoning_content 契约，Anthropic thinking+tool_use 规范同款）；standalone/隔断/跨 turn 不投影；无 thinking 事件链投影逐字节不变；1.22 加法扩展（1.22 迭代规划 D-B1）：多块语义——一块一事件（多块链每事件 meta.blockIndex=块序，单块链 meta 与 1.21 逐字节同形），投影单块 = 1.21 三元组、多块 = blocks 数组（D-B2，消费方 toAnthropic 双形态展开）；1.24-W2 加法扩展（Q-W2 / D-W2-1）：system kind payload.type='settlement' 回合结算回执（actor='runtime'，一 turn 一张——closeTurn〔turnEnd 之前〕与 recoverInterrupted 补记两产出点，字段见 loop/settlement.ts，CAR_SETTLEMENT=off 可关；model_visible=0 白名单不投影同 usage 纪律））；
 export type Actor = 'user' | 'model' | 'plugin' | 'runtime'
@@ -103,6 +104,9 @@ export class SessionLog {
    * 模型可见流只保留最终结果（真实 provider 对重复 tool_call_id/tool_use_id 拒绝或未定义，
    * 1.4 观察项经真实适配器落地升级为缺陷面）。id 缺席不收敛（hostRaw/无 id 载荷形态不变，
    * golden ④ 投影语义兼容）；授权拒绝单条即唯一结果原样保留。适配器侧零改动（消费已收敛上游）。
+   * 1.27.4（S-08）收敛口径升级为**调用代次**（session/toolPairing——恢复 / 结算 / 压缩共用同一
+   * 配对规则）：结果归入其之前最近的同 id 调用，每代次各留自己的最后一条结果——同 id 跨回合
+   * 重号时前一代的结果不再被后一代吞掉；单代次链与 1.6-S1 逐字节一致。
    * 1.14-S2（K-MP-2 / D-40）：compact 事件投影——scoped 内最后一条 compact 生效（last-wins），
    * 其 compactedUpTo 前缀折叠为单条 system 摘要（事件原文不改写，仅投影层折叠）；compact 之前的
    * 请求快照（atSeq ≤ compact.seq）不含 compact 事件 → 投影仍为全量形态（N1 不变量自洽——
@@ -138,6 +142,12 @@ export class SessionLog {
       } // 活跃 turn 无链上事件（异常形态）→ 不过滤（fail-safe 退化为 1.14.1 全量投影）
     }
     const projected = compactedUpTo !== undefined ? scoped.filter(e => e.seq >= compactedUpTo! && !(steerSkip?.(e) ?? false)) : scoped.filter(e => !(steerSkip?.(e) ?? false))
+    // 1.27.4（S-08）：同 id 配对按**调用代次**（session/toolPairing 单点规则——恢复 / 结算 / 压缩
+    // 同一函数）：结果归入其之前最近的同 id 调用，每代次投影自己的最后一条结果——同 id 跨回合
+    // 重号不再吞前一代的结果（旧全局 lastSeq 只剩最后一代，前代 toolCall 无结果）。单代次链
+    // （含授权中间记录 + 最终结果）投影与 1.6-S1 逐字节一致。纯孤儿结果（同 id 首个调用之前）
+    // 维持前缀内 last-wins（下方 lastSeqById 仅此用途）。
+    const pairing = pairToolCalls(projected)
     const lastSeqById = new Map<string, number>()
     for (const e of projected) {
       if (e.kind !== 'toolResult') continue
@@ -223,7 +233,12 @@ export class SessionLog {
       }
       else if (e.kind === 'toolResult') {
         const id = (e.payload as { id?: unknown } | null)?.id
-        if (typeof id === 'string' && lastSeqById.get(id) !== e.seq) continue // D-23：后续有同 id 最终结果，本条为授权中间记录
+        if (typeof id === 'string') {
+          const owner = pairing.resultOwner.get(e.seq)
+          if (owner) {
+            if (owner.results.at(-1)!.seq !== e.seq) continue // D-23：本代次内 last-wins——授权中间记录让位最终结果
+          } else if (lastSeqById.get(id) !== e.seq) continue // 纯孤儿结果：前缀内 last-wins（1.6-S1 兼容线）
+        }
         out.push({ role: 'toolResult', content: e.payload })
       }
     }

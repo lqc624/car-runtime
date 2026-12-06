@@ -10,9 +10,15 @@
  * 加法登记：1.25.1 —— Z-11 附注键（D-V12-1，用户批）：decideByUser 人审回调返回形态加法
  *   boolean → boolean | { approve: boolean; note?: string }（对象形态 = 用户实答，附注随决策
  *   事件 payload +note 落链——单事件完整审计面《v0.12-Z7反向感知Z11同意面Z5召回消费-迭代规划.md》
- *   D-V12-3）；批准与拒绝两档皆可带附注；超时（boolean false 竞速失败）无附注（决策=timeout
+ *   D-V12-3）；批准与拒绝两档皆可带附注；超时（计时器竞速胜出）无附注（决策=timeout
  *   default-deny，附注未及时提交属预期）；对象形态缺布尔 approve = CAR-E-AUTHZ-NOTE fail-visible
  *   （决策不落链）；boolean 形态与超时路径字节兼容（无 note 事件零变化）。seam 45 零加法。
+ * 加法登记：1.27.4 —— S-09 审计语义分离（2026-12-04 交互复核，公开语义变更显式登记）：
+ *   tagged race 区分「用户实答拒绝」与「计时器到点」——用户显式拒绝 = DENIED/user（reason
+ *   'user denied within timeout'），真超时与回调 reject（宿主镜像超时/取消短路）= EXPIRED/timeout
+ *   （字节不变）。**公开审计语义变更**：旧链上的用户拒绝已落 EXPIRED/timeout——append-only
+ *   不改写，读侧 decision/decidedBy 原样渲染即兼容；此前的 EXPIRED 不再一律等于「没人及时答」。
+ *   seam 零加法（Decision / decidedBy 联合类型既有成员）。
  */
 import type { SessionLog } from '../session/log.ts'
 import type { Capability } from '../sandbox/sandbox.ts'
@@ -106,21 +112,42 @@ export class AuthzService {
   async decideByUser(req: AuthzRequest, approve: (req: AuthzRequest) => Promise<boolean | { approve: boolean; note?: string }>): Promise<AuthzDecision> {
     const cached = this.#decisions.get(req.authorizationId)
     if (cached) return cached // 幂等：同 id 返回同一决策（防重放不一致）
-    let raw: boolean | { approve: boolean; note?: string }
-    // 1.27.4（S-02 配套 / 2026-12-04 交互复核）：竞速落定即清计时器（不再悬挂至超时点——
-    // 每次人审泄漏一个存活 120s 定时器）；超时赢时 approve 回调不在此终结（内核无取消通道），
-    // 终结职责在宿主侧镜像超时（同源 timeoutMs 的 waiter 注册表原子 settle——迟到响应
-    // alreadySettled，grant 副作用只认链上 APPROVED）。
+    // 1.27.4（S-09）：tagged race——「用户实答」与「计时器到点」分 tag。用户实答 false = 显式拒绝
+    //（DENIED/user）；计时器胜出 = 真超时（EXPIRED/timeout）；回调 reject = 宿主镜像超时 / 回合取消
+    // 的短路（与内核计时器同语义 default-deny——EXPIRED/timeout 字节不变，不冒充用户显式拒绝）。
+    // 1.27.4（S-02 配套）：竞速落定即清计时器（不再悬挂至超时点——每次人审泄漏一个存活 120s
+    // 定时器）；超时赢时 approve 回调不在此终结（内核无取消通道），终结职责在宿主侧镜像超时
+    //（同源 timeoutMs 的 waiter 注册表原子 settle——迟到响应 alreadySettled，grant 副作用只认链上
+    // APPROVED）。
+    type UserAnswer = boolean | { approve: boolean; note?: string }
+    type RaceOutcome = { kind: 'user'; answer: UserAnswer } | { kind: 'timeout' }
+    let outcome: RaceOutcome
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      raw = await Promise.race([
-        approve(req),
-        new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), this.#timeoutMs) }),
+      outcome = await Promise.race([
+        approve(req).then((answer) => ({ kind: 'user' as const, answer })),
+        new Promise<RaceOutcome>((resolve) => { timer = setTimeout(() => resolve({ kind: 'timeout' }), this.#timeoutMs) }),
       ])
-    } catch { raw = false }
-    finally { if (timer !== undefined) clearTimeout(timer) }
-    // 归一（1.25.1 D-V12-1）：boolean = 既有形态（含超时竞速 false——EXPIRED 无附注）；
-    // 对象 = 用户实答（附注可落）；对象缺布尔 approve = fail-visible 决策不落链
+    } catch {
+      outcome = { kind: 'timeout' } // 回调 reject = 镜像超时/取消短路——同既有 default-deny 形态（非用户实答）
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+    if (outcome.kind === 'timeout') {
+      // 计时器胜出 / 回调 reject：无附注直接 EXPIRED（不进用户实答归一——timeout 通道没有附注语义）
+      return this.#commit({
+        authorizationId: req.authorizationId,
+        decision: 'EXPIRED',
+        decidedBy: 'timeout',
+        reason: `approval timeout after ${this.#timeoutMs}ms (default-deny)`,
+        degraded: this.#degraded,
+        ts: Date.now(),
+      })
+    }
+    // 归一（1.25.1 D-V12-1）：boolean = 既有形态；对象 = 用户实答（附注可落）；对象缺布尔 approve
+    // = fail-visible 决策不落链。1.27.4（S-09）：实答 false = 用户显式拒绝（DENIED/user）——
+    // 与「没人及时答」的 EXPIRED/timeout 在链上分开（旧链 EXPIRED 原样可读）。
+    const raw = outcome.answer
     let approved: boolean
     let note: string | undefined
     if (typeof raw === 'boolean') {
@@ -139,9 +166,9 @@ export class AuthzService {
     }
     const decision: AuthzDecision = {
       authorizationId: req.authorizationId,
-      decision: approved ? 'APPROVED' : 'EXPIRED',
-      decidedBy: approved ? 'user' : 'timeout',
-      reason: approved ? 'user approved within timeout' : `approval timeout after ${this.#timeoutMs}ms (default-deny)`,
+      decision: approved ? 'APPROVED' : 'DENIED',
+      decidedBy: 'user',
+      reason: approved ? 'user approved within timeout' : 'user denied within timeout',
       degraded: this.#degraded,
       ts: Date.now(),
       ...(note ? { note } : {}),

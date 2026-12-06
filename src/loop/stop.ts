@@ -154,6 +154,16 @@ export async function runTurn(opts: {
   tools: Map<string, ToolDef>
   preset?: TurnPreset
   signal?: { aborted: boolean }
+  /**
+   * 1.27.4（S-05 / 2026-12-04 交互复核）：回合装配钩子（宿主装配层 preflight）。每回合至多
+   * 执行一次，位置 = 首个请求快照之前——钩子内落链的装配事件（召回 / 常驻指令对账 / 压缩）
+   * 进入首个请求投影（N1 逐快照自洽）。用于「user 事件已在链上」的回合（引导排队：发出
+   * 时刻落链，轮到执行才装配——装配事件不得提前写入，否则污染当前 turn 请求）。
+   * 抛错 = 正常 error 收口（本函数 catch：turnEnd reason:'error' + stage:'prepare' +
+   * settlement——宿主禁私补 turnEnd）；循环头已取消的回合不装配（零请求零注入）。
+   * 缺省缺席 = 既有行为逐字节不变。
+   */
+  prepare?: () => void | Promise<void>
 }): Promise<TurnResult> {
   const { log, turnId, model, tools, preset = {}, signal } = opts
   const maxSteps = preset.maxSteps ?? 32
@@ -280,6 +290,10 @@ export async function runTurn(opts: {
     }
   }
 
+  // 1.27.4（S-05）：装配钩子执行一次标记 + 抛错标记（turnEnd meta 带 stage:'prepare'——审计可分
+  // 「装配失败」与「模型请求失败」；仅钩子抛错时置位，既有 error 形态零新键）
+  let prepared = false
+  let prepareFailed = false
   try {
     while (steps < maxSteps) {
       if (signal?.aborted) {
@@ -287,6 +301,19 @@ export async function runTurn(opts: {
         const seq = closeTurn({ reason: 'aborted', abortedAt: 'before-request' }).seq
         trail.push({ seq, reason: 'aborted' })
         return { reason: 'aborted', steps, endReasonTrail: trail }
+      }
+      // 1.27.4（S-05）：回合装配钩子——取消检查之后、首个请求快照之前，每回合一次。
+      // 装配期间（异步钩子）的取消由既有循环内取消语义收口（chatStep 零 chunk 检查）
+      if (!prepared) {
+        prepared = true
+        if (opts.prepare) {
+          try {
+            await opts.prepare()
+          } catch (e) {
+            prepareFailed = true
+            throw e
+          }
+        }
       }
       steps++
       // 1.15-S2（K-STEER-1 / D-47）：快照带活跃 turn 口径——与请求投影（chatStep 内
@@ -387,6 +414,8 @@ export async function runTurn(opts: {
     const seq = closeTurn({
       reason: 'error', detail,
       ...(m8 ? { code: e.code, userHint: e.userHint, retryable: e.retryable, ...(e.kind ? { kind: e.kind } : {}) } : {}),
+      // 1.27.4（S-05）：装配钩子抛错 = 正常 error 收口且可审计分型（加法尾键——仅该形态出现）
+      ...(prepareFailed ? { stage: 'prepare' } : {}),
     }).seq
     trail.push({ seq, reason: 'error' })
     return { reason: 'error', steps, endReasonTrail: trail }

@@ -275,8 +275,15 @@ export async function chatStep(opts: ChatStepOptions): Promise<ChatStepResult> {
   }
 
   // 6. finishReason → ModelStep（不可变透传；length 不解析 args——ADR-001 解析前收口）
+  // 1.27.4（S-08）：自动兜底 id 纳入回合与请求代次——旧形态只含请求内 index 与工具名
+  // （`tc-<idx>-<name>`），不同回合 / 同回合多次请求间必然重号（复核 S-08：按全局 id 配对时
+  // 后一代结果吞前一代、恢复层漏补记）。链长在请求间严格递增 → 兜底 id 全链唯一；provider
+  // 自带 id 的调用不受影响（跨 provider 重号由调用代次配对器兜住）。
+  const fallbackGen = `${turnId}-${log.events.length}`
   if (stopReason === 'length') {
-    const truncated = [...calls.values()].filter(c => c.id || c.name).map(c => ({ id: c.id ?? `tc-${c.name ?? 'unknown'}`, tool: c.name ?? 'unknown' }))
+    // 与 toolUse 分支同按 provider index 生成兜底 id：同一响应可能有两个同名、无 id 的
+    // 截断调用；漏掉 idx 会让它们在 maxTokensRetryReadOnly 补错重试时重号，配对器无法再分代。
+    const truncated = [...calls.entries()].sort((a, b) => a[0] - b[0]).filter(([, c]) => c.id || c.name).map(([idx, c]) => ({ id: c.id ?? `tc-${fallbackGen}-${idx}-${c.name ?? 'unknown'}`, tool: c.name ?? 'unknown' }))
     return { stopReason: 'length', ...(text ? { text } : {}), truncatedTools: truncated, secretsRedacted }
   }
   if (stopReason === 'toolUse') {
@@ -297,7 +304,7 @@ export async function chatStep(opts: ChatStepOptions): Promise<ChatStepResult> {
           'proto-invalid-args',
         )
       }
-      toolCalls.push({ id: c.id ?? `tc-${idx}-${c.name}`, tool: c.name, args })
+      toolCalls.push({ id: c.id ?? `tc-${fallbackGen}-${idx}-${c.name}`, tool: c.name, args })
     }
     return { stopReason: 'toolUse', ...(text ? { text } : {}), ...(toolCalls.length ? { toolCalls } : {}), secretsRedacted }
   }

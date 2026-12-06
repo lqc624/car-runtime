@@ -65,6 +65,12 @@
  *   （PtcReplHandle/PtcReplResult/PtcReplOpts/PtcFailureKind）。负面清单（不出面）：REPL worker 内部件
  *   （绑定扫描器/OutputLedger 类本体/worker-entry REPL 协议层）、acorn 传递面、E-4/E-5 登记维持。
  *   EventKind 零新增。
+ * 加法登记：1.27.4 —— 调用代次配对器出面（2026-12-04 内核与桌面端会话交互复核 S-08）：
+ *   pairToolCalls + 2 类型（ToolCallGeneration/ToolPairing）。投影 / 恢复 / 结算 / 压缩四处配对
+ *   收敛为该单点规则（结果归入其之前最近的同 id 调用；授权通过留痕不是结果）；宿主侧对账面
+ *   （桌面链盘对账）消费同一函数——禁各写一套（漂移实锤：桌面曾把授权通过留痕当失败结果）。
+ *   负面清单（不出面）：isAuthzPassTrace（配对器内部判别——消费方读代次 final 即可）。
+ *   EventKind 零新增；runTurn 新增可选 prepare 钩子（S-05 回合装配——同版本内，类型面加法零符号）。
  */
 export { SessionLog, loadSessionLog, deriveSessionId, type SessionEvent, type EventKind, type Actor } from './session/log.ts'
 export { SessionFileStore } from './session/store.ts'
@@ -108,3 +114,5 @@ export { PTC_FAILURE_KINDS, type PtcFailureKind } from './ptc/runCode.ts'
 export { pendingSteerTurns, type PendingSteerTurn } from './session/steer.ts'
 // —— 1.15.1（K-STEER-1 桌面消费面缺口）：恢复层出面（resume 补记 interrupted = R-8 语义）——
 export { recoverInterrupted, type RecoveryReport } from './loop/recover.ts'
+// —— 1.27.4（S-08 / 2026-12-04 交互复核）：调用代次配对器（投影 / 恢复 / 结算 / 压缩 / 宿主对账面共用）——
+export { pairToolCalls, type ToolCallGeneration, type ToolPairing } from './session/toolPairing.ts'
