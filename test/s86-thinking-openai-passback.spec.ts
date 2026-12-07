@@ -12,6 +12,11 @@
  *    单块 redacted → 键缺席；无 thinking = 键缺席逐字节（1.20 兼容线，D-T5 golden 不动）
  *  - s86b：E2E DeepSeek 契约假网关——续轮缺 reasoning_content → 400 同文复现（chatStep
  *    providerUnreachable）；有 → 两轮工具环全通
+ *
+ * 1.27.5 校正（D-A2d / S90，2026-12-06 线上实证）：本文件对「T1-T5 续轮 400」的归因——「纯壳
+ * assistant(tool_calls) 消息缺 reasoning_content 即 400」——与链上事实不符：同会话纯壳单调用轮
+ * （含裸消息）续轮全部 200；7 次 400 全部发生在**带 thinking 的并行响应**之后。真实成因是一次响应被
+ * 拆成多条 assistant 消息重放（见 s90 头注）。占位机制保留（无害），s86d 的拆分断言已改为完整重放。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -123,8 +128,9 @@ test('S86b: E2E——DeepSeek 契约假网关：续轮缺 reasoning_content → 
       const parsed = JSON.parse(body) as { messages: Array<{ role: string; content: unknown; tool_calls?: unknown; reasoning_content?: unknown }> }
       const hasToolMsg = parsed.messages.some(m => m.role === 'tool')
       if (hasToolMsg) {
-        // 1.27.3 严格化（v4 系实测契约 2026-11-30）：每条 assistant(tool_calls) 消息都必须带
-        // reasoning_content——parallel tool use 拆分投影下其余 N-1 条缺失即 400（T1-T5 五连挂）
+        // 1.27.3 严格化：每条 assistant(tool_calls) 消息都必须带 reasoning_content（在场性校验）。
+        // 1.27.5 校正：在场性并非线上 400 的成因（纯壳单调用轮裸消息续轮实测 200）——成因是并行
+        // 响应的拆分重放；本网关保留在场性校验作为下限，s86d 另加完整重放校验
         const bad = parsed.messages.find(m => m.role === 'assistant' && Array.isArray(m.tool_calls) && !(typeof m.reasoning_content === 'string' && m.reasoning_content.length))
         if (bad) {
           sawMissing400 = true
@@ -239,18 +245,26 @@ test('S86c: toOpenAI 段折叠——连续 toolCall 折叠单条 tool_calls 数�
   }, '单条段无折叠——wire 与 1.27.2 逐字节一致')
 })
 
-// ==================== s86d：E2E multi-tool-call（1.27.3 / D-A2c） ====================
+// ==================== s86d：E2E multi-tool-call（1.27.3 / D-A2c → 1.27.5 / D-A2d） ====================
 
-test('S86d: E2E——parallel tool use（1 reasoning + 2 tool_calls 轮）续轮严格 enforce 全通', async () => {
+test('S86d: E2E——parallel tool use（1 reasoning + 2 tool_calls 轮，真实交错链含授权留痕）续轮重放为单条 assistant 消息', async () => {
   let sawMissing400 = false
   const server = createServer((req, res) => {
     let body = ''
     req.on('data', c => { body += c })
     req.on('end', () => {
-      const parsed = JSON.parse(body) as { messages: Array<{ role: string; tool_calls?: unknown; reasoning_content?: unknown }> }
+      const parsed = JSON.parse(body) as { messages: Array<{ role: string; tool_calls?: Array<{ id: string }>; tool_call_id?: string; reasoning_content?: unknown }> }
       const hasToolMsg = parsed.messages.some(m => m.role === 'tool')
       if (hasToolMsg) {
-        const bad = parsed.messages.find(m => m.role === 'assistant' && Array.isArray(m.tool_calls) && !(typeof m.reasoning_content === 'string' && m.reasoning_content.length))
+        // 1.27.5（D-A2d / S90）：「完整重放」——本网关发出的那次响应（reasoning「平行推理」+ mc_1/mc_2）
+        // 必须重放为一条 assistant(tool_calls) 消息（两 id 保序 + 该 reasoning_content）。
+        // 旧校验只查 reasoning_content 在场性，且旧断言认可「2 条独立消息」的拆分形态——
+        // 线上实测（2026-12-06 S-mx31w2if）该拆分形态被网关以同文 400 拒绝（见 S90 头注）。
+        const holders = parsed.messages.filter(m => m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.some(c => c.id === 'mc_1' || c.id === 'mc_2'))
+        const intact = holders.length === 1
+          && holders[0]!.tool_calls.map(c => c.id).join(',') === 'mc_1,mc_2'
+          && holders[0]!.reasoning_content === '平行推理'
+        const bad = !intact || parsed.messages.find(m => m.role === 'assistant' && Array.isArray(m.tool_calls) && !(typeof m.reasoning_content === 'string' && m.reasoning_content.length))
         if (bad) {
           sawMissing400 = true
           res.writeHead(400, { 'content-type': 'application/json', connection: 'close' })
@@ -278,24 +292,32 @@ test('S86d: E2E——parallel tool use（1 reasoning + 2 tool_calls 轮）续轮
     assert.equal(r1.stopReason, 'toolUse')
     assert.equal(r1.toolCalls!.length, 2, 'parallel tool use 两调用')
     assert.equal(log.events.filter(e => e.kind === 'thinking').length, 1, '1 段 thinking 落链')
-    // 真实 runTurn 口径（1.24.2 F5 实锤）：parallel tool use 逐执行逐落链——交错形态
-    // tc → tr → tc → tr（投影后 toolCall 之间隔 toolResult，不构成相邻段——1.27.3 主修复
-    // 是 log.ts 投影重放而非折叠；折叠面保留为相邻形态防御）
-    log.append('model', 'toolCall', 'T1', r1.toolCalls![0]!)
-    log.append('plugin', 'toolResult', 'T1', { id: r1.toolCalls![0]!.id, result: { ok: 1 } })
-    log.append('model', 'toolCall', 'T1', r1.toolCalls![1]!)
-    log.append('plugin', 'toolResult', 'T1', { id: r1.toolCalls![1]!.id, result: { ok: 2 } })
-    // T2 续轮——1.27.2 形态（拆分 + 仅首条带 reasoning）下严格 enforce 必 400；折叠修复后全通
+    // 真实 runTurn 口径（1.24.2 F5 实锤 + 1.27.5 S90 线上实证）：parallel tool use 逐执行逐落链——
+    // 交错形态 tc → [授权决策留痕 turnId=authz:…] → [授权通过中间记录] → tr → tc → …。
+    // 1.27.5 前本夹具缺授权留痕（兄弟调用因此拿到重放 thinking）；真实链上拿到的是占位，
+    // 且一次响应被拆成多条 assistant 消息——v4 网关 400（S90 头注）。
+    const [c1, c2] = r1.toolCalls! as [{ id: string }, { id: string }]
+    for (const c of [c1, c2]) {
+      log.append('model', 'toolCall', 'T1', c)
+      const authorizationId = `S-s86-multi:rule:${c.id}`
+      log.append('runtime', 'turnEnd', `authz:${authorizationId}`, { authorizationId, decision: 'APPROVED', decidedBy: 'policy', degraded: false }, { reason: 'rule allow' })
+      log.append('runtime', 'toolResult', 'T1', { id: c.id, error: 'authorization-denied', granted: true, mode: 'confirm' })
+      log.append('plugin', 'toolResult', 'T1', { id: c.id, result: { ok: c.id } })
+    }
+    // T2 续轮——拆分形态（旧投影：2 条 assistant 消息、第二条带占位）下完整重放网关必 400；归并后全通
     log.append('user', 'user', 'T2', '继续')
     const r2 = await chatStep({ core, log, turnId: 'T2', model: 'deepseek-ai/deepseek-v4-flash', tools: [] })
     assert.equal(r2.stopReason, 'stop')
     assert.equal(r2.text, '完成')
-    assert.equal(sawMissing400, false, '折叠后每条 tool_calls 消息都带 reasoning_content——严格 enforce 未触发')
-    // 1.27.3 wire 断言（交错真实形态）：2 条独立 assistant(tool_calls) 消息、每条带同轮 reasoning_content
-    const t2msgs = JSON.parse(seenBodies[1]!).messages as Array<{ role: string; tool_calls?: unknown; reasoning_content?: string }>
+    assert.equal(sawMissing400, false, '一次响应重放为单条 assistant(tool_calls) 消息——完整重放校验未触发 400')
+    // 1.27.5 wire 断言（交错真实形态归并）：1 条 assistant(tool_calls) 消息，两 tool_calls 保序 + 该响应 reasoning_content
+    const t2msgs = JSON.parse(seenBodies[1]!).messages as Array<{ role: string; tool_calls?: Array<{ id: string }>; tool_call_id?: string; reasoning_content?: string }>
     const t2asst = t2msgs.filter(m => m.role === 'assistant' && Array.isArray(m.tool_calls))
-    assert.equal(t2asst.length, 2, '交错形态——2 条独立 assistant(tool_calls) 消息')
-    assert.ok(t2asst.every(m => m.reasoning_content === '平行推理'), '投影重放——每条都带同轮 reasoning_content（v4 enforce 全覆盖）')
+    assert.equal(t2asst.length, 1, '一次响应一条 assistant(tool_calls) 消息（不拆分）')
+    assert.deepEqual(t2asst[0]!.tool_calls!.map(c => c.id), ['mc_1', 'mc_2'], 'tool_calls 两元素保序')
+    assert.equal(t2asst[0]!.reasoning_content, '平行推理', '该响应 reasoning_content 随消息回传（非占位）')
+    const at = t2msgs.indexOf(t2asst[0]!)
+    assert.deepEqual(t2msgs.slice(at + 1, at + 3).map(m => [m.role, m.tool_call_id]), [['tool', 'mc_1'], ['tool', 'mc_2']], '两条 tool 消息紧随其后')
   } finally {
     server.close()
   }

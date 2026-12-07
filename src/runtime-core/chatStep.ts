@@ -104,6 +104,10 @@ export async function chatStep(opts: ChatStepOptions): Promise<ChatStepResult> {
   // 只查 reasoning 在场性，null/空串仍 400 而非空占位可过）。**按模型族收口**：deepseek 系
   // 才注入——其他 anthropic/openai 网关（尤其 Claude 官方对无签名 thinking 块敏感）保持
   // 1.20 wire 字节不变（D-T5 兼容线，S33 golden 原样）。
+  // 1.27.5 校正（D-A2d / S90）：上文「shell 消息违规」的归因与链上事实不符——纯壳单调用轮（含裸
+  // 消息）续轮实测 200；T1-T5 的 400 全部发生在带 thinking 的并行响应之后，成因是一次响应被拆成
+  // 多条 assistant 消息重放（已由 deriveMessages 响应组归并修复）。占位机制保留：对真实纯壳响应
+  // 仍给出在场性保障，不改变已修复链路的 wire。
   if (/deepseek/i.test(model)) {
     for (const m of messages) {
       const c = m.content as { toolCall?: unknown; thinking?: unknown } | unknown

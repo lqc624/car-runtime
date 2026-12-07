@@ -30,6 +30,24 @@ const sha = (s: string) => createHash('sha256').update(s).digest('hex')
 const canonical = (e: Omit<SessionEvent, 'hash'>) =>
   sha(JSON.stringify({ seq: e.seq, ts: e.ts, actor: e.actor, kind: e.kind, turnId: e.turnId, payload: e.payload, meta: e.meta ?? null, prevHash: e.prevHash }))
 
+/**
+ * 1.27.5（D-A2d）：执行期记录——工具结果 / 授权决策留痕（AuthzService #commit：turnId=authz:…）/
+ * 对象形态 system 审计叙事（bash/*、browser/*、subagent/* 等宿主叙事）。共性：model_visible=0（投影
+ * 不出站）且**不开启新的模型响应**——不关闭响应组（兄弟 toolCall 归并的前提）。回合结算回执
+ * （payload.type='settlement'）不在其列：它是回合工具阶段的终点，按边界处理。
+ * thinking 重放隔断（deriveMessages 主循环）另有口径：仅工具结果与授权留痕透明——对象叙事保留
+ * 1.22 隔断语义（S80-4）。
+ */
+function isAuthzTraceEvent(e: SessionEvent): boolean {
+  const p = (e.payload ?? null) as Record<string, unknown> | null
+  return e.kind === 'turnEnd' && e.turnId.startsWith('authz:') && typeof p?.authorizationId === 'string'
+}
+function isExecutionRecord(e: SessionEvent): boolean {
+  if (e.kind === 'toolResult' || isAuthzTraceEvent(e)) return true
+  const p = (e.payload ?? null) as Record<string, unknown> | null
+  return e.kind === 'system' && typeof e.payload !== 'string' && p?.type !== 'settlement'
+}
+
 export interface ModelSnapshot {
   /** 快照对应日志前缀边界（事件数），断言时逐字节比对前缀投影 */
   atSeq: number
@@ -117,6 +135,12 @@ export class SessionLog {
    * 快照（快照会误杀 turn 内落的 toolResult——agent loop 依赖实时投影），过滤口径精确匹配
    * 「turn 外增量不进、turn 内增量照进」；无引导事件时过滤零命中，投影与 1.14.1 逐字节一致
    * （兼容线）。缺省（无 opts）= 1.14.1 行为零变化。
+   * 1.27.5（D-A2d）：响应组归并——**一次模型响应重放为一条 assistant 消息**（同响应的全部 toolCall
+   * 相邻出站、tool_result 全部紧随其后）。起因：executeBatch 逐执行逐落链，并行调用的链上形态
+   * 必然交错（tc → [授权决策留痕] → [授权通过中间记录] → tr → tc → …），按链序逐条出站会把一次
+   * 响应拆成多条 assistant(toolCall) 消息——tokenhub anthropic 形续轮 400（S90 头注）。执行期记录
+   * （isExecutionRecord）不开启新响应：响应组开启期间 toolResult 缓冲，其后紧邻的同 turn toolCall
+   * 先于缓冲结果出站；非执行期事件关闭响应组并按序冲刷。前缀投影仍是前缀的纯函数（N1 逐快照自洽）。
    */
   deriveMessages(upTo?: number, opts?: { activeTurnId?: string }): Array<{ role: string; [k: string]: unknown }> {
     const scoped = upTo !== undefined ? this.events.slice(0, upTo) : this.events
@@ -173,15 +197,33 @@ export class SessionLog {
     // 新 thinking 事件（非连续 thinking = 新响应轮——一轮响应内多块连续落链，1.22 D-B2 多块聚合
     // 依赖连续性）。消费不清空对 anthropic 形的 wire 形态由 toAnthropic 兄弟去重保持（1.27.3，
     // llm.ts——anthropic 形 1.21.1 过审形态逐字节不变）。
+    // 1.27.5（D-A2d）：重放不被授权留痕架空——上述「同 turn 每 toolCall 重放」在真实链上曾被授权决策
+    // 留痕隔断（turnId=authz:… ≠ 回合号 → 旧隔断条件清空 pendingBlocks，兄弟调用拿到的是 chatStep
+    // 占位而非同轮 thinking）。隔断口径：user / system（任意形态——1.22 隔断语义不变，S80-4）/
+    // usage（**响应起点**：chatStep 先落 usage 再落 thinking——纯壳响应不得沿用前一响应的 thinking；
+    // 旧口径靠授权留痕「顺手」清空，非受控工具无留痕时会串轮）/ 其余事件跨 turn。工具结果与
+    // 授权留痕对重放透明（不参与跨 turn 判定）。
     let lastEventKind: string | null = null
+    // 1.27.5（D-A2d）：响应组——开启期间的 toolResult 缓冲至组关闭（兄弟 toolCall 先于结果出站）
+    let groupTurn: string | null = null
+    const groupResults: Array<{ role: string; [k: string]: unknown }> = []
+    const closeGroup = (): void => {
+      if (groupTurn === null) return
+      out.push(...groupResults)
+      groupResults.length = 0
+      groupTurn = null
+    }
     for (const e of projected) {
       const prevKind = lastEventKind
       lastEventKind = e.kind
       // 1.24-W2（D-W2-1）：settlement 回执不投影（model_visible=0 同 usage 纪律——结算凭据是
       // 审计面事实非模型上下文；system kind 语义位但 payload.type 判别排除，先于 thinking
       // 隔断检查，杜绝任何投影面影响；无 settlement 链投影逐字节不变）
-      if (e.kind === 'system' && (e.payload as { type?: unknown } | null)?.type === 'settlement') continue
-      if (pendingBlocks.length && (e.turnId !== pendingThinkingTurn || e.kind === 'user' || e.kind === 'system')) pendingBlocks = []
+      if (e.kind === 'system' && (e.payload as { type?: unknown } | null)?.type === 'settlement') { closeGroup(); continue }
+      const exec = isExecutionRecord(e)
+      if (!exec && e.kind !== 'toolCall') closeGroup()
+      const thinkingTransparent = e.kind === 'toolResult' || isAuthzTraceEvent(e)
+      if (pendingBlocks.length && (e.kind === 'user' || e.kind === 'system' || e.kind === 'usage' || (!thinkingTransparent && e.turnId !== pendingThinkingTurn))) pendingBlocks = []
       if (e.kind === 'thinking') {
         // 1.27.3：非连续 thinking = 新响应轮——上一轮块重置（同轮多块聚合不破：块间无他事件）
         if (prevKind !== 'thinking') pendingBlocks = []
@@ -229,6 +271,10 @@ export class SessionLog {
         // 1.27.3 纯壳场景（无 thinking 可重放）不在投影层兜底——占位注入按模型族在 chatStep
         // 收口（deepseek 系 enforce 网关专用；其他 anthropic 网关——尤其 Claude 官方对无签名
         // thinking 块敏感——保持 1.20 wire 字节不变，D-T5 兼容线不破，S33 golden 原样）。
+        // 1.27.5（D-A2d）：响应组开启——同 turn 且其间仅执行期记录 = 兄弟调用（同一次响应），组保持
+        // 开启、结果继续缓冲；他 turn 调用先关闭前组
+        if (groupTurn !== null && groupTurn !== e.turnId) closeGroup()
+        groupTurn = e.turnId
         out.push(msg)
       }
       else if (e.kind === 'toolResult') {
@@ -239,9 +285,11 @@ export class SessionLog {
             if (owner.results.at(-1)!.seq !== e.seq) continue // D-23：本代次内 last-wins——授权中间记录让位最终结果
           } else if (lastSeqById.get(id) !== e.seq) continue // 纯孤儿结果：前缀内 last-wins（1.6-S1 兼容线）
         }
-        out.push({ role: 'toolResult', content: e.payload })
+        // 1.27.5（D-A2d）：响应组开启期间缓冲（同响应的兄弟 toolCall 先于全部结果出站）；组外结果原位出站
+        ;(groupTurn !== null ? groupResults : out).push({ role: 'toolResult', content: e.payload })
       }
     }
+    closeGroup()
     return out
   }
 
