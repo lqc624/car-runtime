@@ -19,6 +19,7 @@
  *    （消费后以正常 user 事件身份进该 turn 投影——Model-visible means logged 由构造保证）。
  */
 import type { SessionLog } from './log.ts'
+import { retractedTurnIds } from './retract.ts'
 
 export interface PendingSteerTurn {
   /** 引导 user 事件 seq（发出时刻链上位置——FIFO 序） */
@@ -37,10 +38,13 @@ export function pendingSteerTurns(log: SessionLog, opts: { /** 排除当前执�
   for (const e of log.events) {
     if (e.kind === 'turnEnd') closed.add(e.turnId)
   }
+  // 1.27.6（ZS-2）：已撤回回合永不消费（session/retract 单点规则——与投影 / 恢复 / 摘要输入同一集合）
+  const retracted = retractedTurnIds(log.events)
   const out: PendingSteerTurn[] = []
   for (const e of log.events) {
     if (e.kind !== 'user') continue
     if (closed.has(e.turnId)) continue // 已消费 / 已 recover 补记 interrupted——不算 pending
+    if (retracted.size > 0 && retracted.has(e.turnId)) continue // 已撤回——不执行（用户已作废该输入）
     if (opts.excludeTurnId && e.turnId === opts.excludeTurnId) continue // 当前执行中 turn
     out.push({ seq: e.seq, ts: e.ts, turnId: e.turnId, text: e.payload })
   }

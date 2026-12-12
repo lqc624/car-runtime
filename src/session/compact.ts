@@ -22,6 +22,7 @@
  */
 import type { SessionEvent, SessionLog } from './log.ts'
 import { pairToolCalls } from './toolPairing.ts'
+import { retractedTurnIds } from './retract.ts'
 
 export interface CompactionConfig {
   /** 缺省 false = 行为零变化（1.13 兼容线） */
@@ -137,8 +138,10 @@ export function planCompaction(log: SessionLog, protectLastTurns = 4): Compactio
   return { compactedUpTo: protectStart, compactedTurns: turns.size, events: compacted }
 }
 
-/** 确定性摘要（缺省生成器）：事实拼装（轮次意图 + 工具统计 + 收口状态），禁估算禁 LLM 依赖 */
-export function defaultSummarizer(events: readonly SessionEvent[]): string {
+/** 确定性摘要（缺省生成器）：事实拼装（轮次意图 + 工具统计 + 收口状态），禁估算禁 LLM 依赖。
+ *  1.27.6（ZS-2）：retracted = 已撤回回合集——其 user 输入不进摘要（摘要一经落链不可改写，撤回也无法
+ *  把输入从摘要里摘出；折叠事件数 / seq 区间仍按真实折叠区间报）。 */
+export function defaultSummarizer(events: readonly SessionEvent[], retracted: ReadonlySet<string> = new Set()): string {
   const cut = (v: unknown, n: number) => {
     const s = typeof v === 'string' ? v : JSON.stringify(v)
     return s.length > n ? s.slice(0, n) + '…' : s
@@ -147,8 +150,10 @@ export function defaultSummarizer(events: readonly SessionEvent[]): string {
   const toolCounts = new Map<string, number>()
   const endReasons = new Map<string, number>()
   for (const e of events) {
-    if (e.kind === 'user') lines.push(`- [${e.turnId}] 用户：${cut(e.payload, 200)}`)
-    else if (e.kind === 'assistant' && typeof e.payload === 'string' && e.payload.trim()) lines.push(`- [${e.turnId}] 助手：${cut(e.payload, 160)}`)
+    if (e.kind === 'user') {
+      if (retracted.size > 0 && retracted.has(e.turnId)) continue // 已撤回输入不进摘要
+      lines.push(`- [${e.turnId}] 用户：${cut(e.payload, 200)}`)
+    } else if (e.kind === 'assistant' && typeof e.payload === 'string' && e.payload.trim()) lines.push(`- [${e.turnId}] 助手：${cut(e.payload, 160)}`)
     else if (e.kind === 'toolCall') {
       const p = e.payload as { tool?: unknown }
       const name = typeof p?.tool === 'string' ? p.tool : '?'
@@ -177,7 +182,11 @@ export function applyCompaction(
   opts: { protectLastTurns?: number; turnId?: string; summarize?: (events: readonly SessionEvent[]) => string } = {},
 ): SessionEvent {
   const plan = planCompaction(log, opts.protectLastTurns ?? 4)
-  const summary = opts.summarize ? opts.summarize(plan.events) : defaultSummarizer(plan.events)
+  // 1.27.6（ZS-2）：摘要输入剔除已撤回输入（集合取全链——撤回叙事可能落在折叠区间之后）。
+  // 注入摘要器拿剔除后的清单；缺省生成器拿全量清单 + 集合（折叠事件数 / seq 区间如实报）。
+  const retracted = retractedTurnIds(log.events)
+  const summaryInput = retracted.size > 0 ? plan.events.filter((e) => !(e.kind === 'user' && retracted.has(e.turnId))) : plan.events
+  const summary = opts.summarize ? opts.summarize(summaryInput) : defaultSummarizer(plan.events, retracted)
   if (typeof summary !== 'string' || !summary.trim().length) {
     throw new Error(`CAR-E-COMPACT-SUMMARY: 摘要生成产物为空（fail-visible，禁静默折叠空摘要）`)
   }

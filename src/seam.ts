@@ -71,6 +71,15 @@
  *   （桌面链盘对账）消费同一函数——禁各写一套（漂移实锤：桌面曾把授权通过留痕当失败结果）。
  *   负面清单（不出面）：isAuthzPassTrace（配对器内部判别——消费方读代次 final 即可）。
  *   EventKind 零新增；runTurn 新增可选 prepare 钩子（S-05 回合装配——同版本内，类型面加法零符号）。
+ * 加法登记：1.27.6 —— 排队消息撤回出面（ZS-2 / 2026-12-08《ZCode会话交互借鉴与CAR桌面优化方案》Q-ZS2
+ *   用户裁决）：retractQueuedTurn 出面（唯一写入点——校验 + 追加 `turn/retract` 对象形态 system 叙事
+ *   〔payload.type 先例，事件归属被撤回回合，EventKind 零新增〕；撤回 = 该输入不执行且不进后续任何模型
+ *   请求）+ TurnRetractPayload 类型。单点规则四处消费：pendingSteerTurns（FIFO 消费面）/ deriveMessages
+ *   （模型投影面——与 D-47 steerSkip 同层过滤，前缀纯函数）/ recoverInterrupted（恢复补记面——不补记
+ *   interrupted、不进 notExecutedTurns）/ applyCompaction（摘要输入剔除）。校验 fail-visible：仅限从未派发
+ *   的回合（名下只有 user 事件——turn/retry 叙事不算派发）、未收口、未重复、未折入压缩摘要。
+ *   负面清单（不出面）：retractedTurnIds（已撤回回合集判别——内部单点，消费方读 pendingSteerTurns 结果
+ *   与链上叙事即可；渲染层按 payload.type 派生展示态）、TURN_RETRACT_TYPE 常量（随类型载荷语义可达）。
  */
 export { SessionLog, loadSessionLog, deriveSessionId, type SessionEvent, type EventKind, type Actor } from './session/log.ts'
 export { SessionFileStore } from './session/store.ts'
@@ -116,3 +125,5 @@ export { pendingSteerTurns, type PendingSteerTurn } from './session/steer.ts'
 export { recoverInterrupted, type RecoveryReport } from './loop/recover.ts'
 // —— 1.27.4（S-08 / 2026-12-04 交互复核）：调用代次配对器（投影 / 恢复 / 结算 / 压缩 / 宿主对账面共用）——
 export { pairToolCalls, type ToolCallGeneration, type ToolPairing } from './session/toolPairing.ts'
+// —— 1.27.6（ZS-2 / 2026-12-08 会话交互借鉴篇 Q-ZS2）：排队消息撤回（唯一写入点——校验 + turn/retract 叙事）——
+export { retractQueuedTurn, type TurnRetractPayload } from './session/retract.ts'

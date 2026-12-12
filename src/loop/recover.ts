@@ -8,6 +8,7 @@
  */
 import type { SessionLog } from '../session/log.ts'
 import { pairToolCalls } from '../session/toolPairing.ts'
+import { retractedTurnIds } from '../session/retract.ts'
 import { appendSettlement } from './settlement.ts'
 
 export interface RecoveryReport {
@@ -42,8 +43,11 @@ export function recoverInterrupted(log: SessionLog): RecoveryReport {
   const report: RecoveryReport = { turnsClosed: 0, pairedCalls: 0, notExecutedTurns: [] }
   const openTurns = new Set<string>()
   const closedTurns = new Set<string>()
+  // 1.27.6（ZS-2）：已撤回回合不是「中断现场」——用户已明确作废该输入：不补记 interrupted、不进
+  // notExecutedTurns（否则恢复后又会把它当「未执行输入」请用户重发）。session/retract 单点规则。
+  const retracted = retractedTurnIds(log.events)
   for (const e of log.events) {
-    if (e.kind === 'user') openTurns.add(e.turnId)
+    if (e.kind === 'user' && !retracted.has(e.turnId)) openTurns.add(e.turnId)
     if (e.kind === 'turnEnd') { closedTurns.add(e.turnId); openTurns.delete(e.turnId) }
   }
   // 1.27.4（S-10）：恢复前的未闭合用户输入清单（先于补记扫描——报告反映恢复前事实）。

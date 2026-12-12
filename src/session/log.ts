@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { decodeLogBuffer, splitJsonlLines } from './format.ts'
 import { pairToolCalls } from './toolPairing.ts'
+import { retractedTurnIds } from './retract.ts'
 
 export type EventKind = 'user' | 'assistant' | 'toolCall' | 'toolResult' | 'turnEnd' | 'goalUpdate' | 'hostRaw' | 'fork' | 'system' | 'usage' | 'compact' | 'routing' | 'memory' | 'thinking' // M3-S11 加法扩展：多宿主归一化降级通道（pattern 未命中留痕，零静默）；M5-DEC4 加法扩展：跨宿主 fork 标记事件；1.4-S2 加法扩展：system prompt 落链（§3.5.5：新模型可见输入 = 新事件类型）；1.11-S2 加法扩展：usage 计量事实（D-33，actor='runtime'、model_visible=0 不进模型消息流，deriveMessages 不投影）；六值 TurnEndReason 不变；1.14-S2 加法扩展（K-MP-2 / D-40）：历史压缩事件（actor='runtime'，append-only 只追加——payload={summary, compactedUpTo, ...}，投影按 compactedUpTo 前缀折叠为摘要，原事件链不改写）；1.14-S4 加法扩展（K-POOL-1 / D-42）：模型池路由决策（actor='runtime'，payload.type='decide'，selected/reason/retries/attempts——禁静默换模型；model_visible=0 不进模型消息流，deriveMessages 不投影——同 usage 纪律）；1.15-S1 加法扩展（K-MEM-1 / D-46）：白盒记忆操作事件（actor='user' 宿主代理用户操作，turnId='memory' 会话级标识同 'compaction' 先例，payload.type='write'|'edit'|'delete'|'rollback'——审计链同源差异化面，链即版本库〔rollback 恢复数据源=链上 payload.before/after 全文〕；model_visible=0 不进模型消息流——记忆注入走宿主装配层 system ctx 行，deriveMessages 不投影）；1.21 加法扩展（R-TOKENHUB-1 / D-T2）：thinking 事件（actor='model'，payload=thinking 原文禁改写，meta={signature?, redacted?, secretsRedacted?}——先于 assistant/toolCall 落链；投影 = 同 turn 首个 toolCall 消息附加回传（工具环 reasoning_content 契约，Anthropic thinking+tool_use 规范同款）；standalone/隔断/跨 turn 不投影；无 thinking 事件链投影逐字节不变；1.22 加法扩展（1.22 迭代规划 D-B1）：多块语义——一块一事件（多块链每事件 meta.blockIndex=块序，单块链 meta 与 1.21 逐字节同形），投影单块 = 1.21 三元组、多块 = blocks 数组（D-B2，消费方 toAnthropic 双形态展开）；1.24-W2 加法扩展（Q-W2 / D-W2-1）：system kind payload.type='settlement' 回合结算回执（actor='runtime'，一 turn 一张——closeTurn〔turnEnd 之前〕与 recoverInterrupted 补记两产出点，字段见 loop/settlement.ts，CAR_SETTLEMENT=off 可关；model_visible=0 白名单不投影同 usage 纪律））；
 export type Actor = 'user' | 'model' | 'plugin' | 'runtime'
@@ -47,6 +48,12 @@ function isExecutionRecord(e: SessionEvent): boolean {
   const p = (e.payload ?? null) as Record<string, unknown> | null
   return e.kind === 'system' && typeof e.payload !== 'string' && p?.type !== 'settlement'
 }
+
+/**
+ * 1.27.6（ZS-2）：撤回输入不出投影——已撤回回合（session/retract 单点规则）的 user 事件与 steerSkip
+ * 同层过滤。撤回叙事在 user 事件之后追加：撤回前的请求快照重算逐字节不变（N1）；无叙事的链过滤谓词
+ * 与 1.27.5 逐字节同形。
+ */
 
 export interface ModelSnapshot {
   /** 快照对应日志前缀边界（事件数），断言时逐字节比对前缀投影 */
@@ -141,6 +148,10 @@ export class SessionLog {
    * 响应拆成多条 assistant(toolCall) 消息——tokenhub anthropic 形续轮 400（S90 头注）。执行期记录
    * （isExecutionRecord）不开启新响应：响应组开启期间 toolResult 缓冲，其后紧邻的同 turn toolCall
    * 先于缓冲结果出站；非执行期事件关闭响应组并按序冲刷。前缀投影仍是前缀的纯函数（N1 逐快照自洽）。
+   * 1.27.6（ZS-2）：撤回输入不出投影——已撤回回合（session/retract 单点规则）的 user 事件与 steerSkip
+   * 同层过滤（不进主循环 = 不触达思考隔断 / 响应组关闭等 user 事件副作用，「从未存在」语义）。撤回叙事在
+   * user 事件之后追加：撤回前的请求快照前缀不含叙事，重算逐字节不变；无叙事的链 retracted 为空集，
+   * 过滤谓词与 1.27.5 逐字节同形。
    */
   deriveMessages(upTo?: number, opts?: { activeTurnId?: string }): Array<{ role: string; [k: string]: unknown }> {
     const scoped = upTo !== undefined ? this.events.slice(0, upTo) : this.events
@@ -165,7 +176,11 @@ export class SessionLog {
         steerSkip = (e: SessionEvent) => e.kind === 'user' && e.turnId !== opts.activeTurnId && e.seq > turnStartSeq
       } // 活跃 turn 无链上事件（异常形态）→ 不过滤（fail-safe 退化为 1.14.1 全量投影）
     }
-    const projected = compactedUpTo !== undefined ? scoped.filter(e => e.seq >= compactedUpTo! && !(steerSkip?.(e) ?? false)) : scoped.filter(e => !(steerSkip?.(e) ?? false))
+    // 1.27.6（ZS-2）：已撤回回合的 user 事件不出投影（集合按前缀切片派生——前缀纯函数）
+    const retracted = retractedTurnIds(scoped)
+    const hidden = (e: SessionEvent): boolean =>
+      (steerSkip?.(e) ?? false) || (retracted.size > 0 && e.kind === 'user' && retracted.has(e.turnId))
+    const projected = compactedUpTo !== undefined ? scoped.filter(e => e.seq >= compactedUpTo! && !hidden(e)) : scoped.filter(e => !hidden(e))
     // 1.27.4（S-08）：同 id 配对按**调用代次**（session/toolPairing 单点规则——恢复 / 结算 / 压缩
     // 同一函数）：结果归入其之前最近的同 id 调用，每代次投影自己的最后一条结果——同 id 跨回合
     // 重号不再吞前一代的结果（旧全局 lastSeq 只剩最后一代，前代 toolCall 无结果）。单代次链
