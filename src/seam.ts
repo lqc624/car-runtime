@@ -80,6 +80,13 @@
  *   的回合（名下只有 user 事件——turn/retry 叙事不算派发）、未收口、未重复、未折入压缩摘要。
  *   负面清单（不出面）：retractedTurnIds（已撤回回合集判别——内部单点，消费方读 pendingSteerTurns 结果
  *   与链上叙事即可；渲染层按 payload.type 派生展示态）、TURN_RETRACT_TYPE 常量（随类型载荷语义可达）。
+ * 语义登记：1.27.7 —— 排队输入锚定派发点（2026-12-12 用户令「新发现的修复」；0.24.0 批 A 验收抓出的既有
+ *   缺陷，自引导功能上线即存在）：deriveMessages 把回合的**派发前输入**（排队消息——发出时刻落链，链上
+ *   位置早于正在执行回合的回答）投影到派发点之后（装配注入行之后、首个响应事件之前）——排队回合的首个
+ *   请求与串行发送逐字节同形（末条 user），不再以 assistant 结尾；压缩折叠边界同口径（排队输入不再被
+ *   摘要吞掉）。既有符号语义变更、零符号加法（seam 计数不变）；判别读宿主 turn/dispatch 叙事（恢复层 /
+ *   撤回面同源）。兼容线：无叙事的链投影逐字节不变；含叙事且含排队回合的链（桌面 0.23.0 起）新请求的
+ *   历史重排为对话序——链不改写（append-only 不破），模型可见历史与修复前实际发出的请求不一致，显式登记。
  */
 export { SessionLog, loadSessionLog, deriveSessionId, type SessionEvent, type EventKind, type Actor } from './session/log.ts'
 export { SessionFileStore } from './session/store.ts'

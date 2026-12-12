@@ -23,9 +23,10 @@
  * s91a~d 只用既有符号 + 手写契约形态叙事（落码前必红——红证）；s91e 起消费新出面 retractQueuedTurn。
  *
  * 登记事实（现状钉成可执行证据，非设计意图）：s91b′ 未撤回的排队输入会进入其后新回合（宿主 FIFO
- * 收口 + 撤回面的动机）；s91h 排队回合首个请求的消息序 = 自身输入先于上一回合回答、末条为 assistant
- * （0.24.0 批 A 验收反转探针抓出，普通排队即成立——D-47 只隔离「更晚排队的输入」，不改写这一序；
- * 属既有缺陷非本批引入，另立 1.27.7 处理）。
+ * 收口 + 撤回面的动机）。
+ * s91h 原为第二条登记事实——排队回合首个请求的消息序 = 自身输入先于上一回合回答、末条为 assistant
+ * （0.24.0 批 A 验收反转探针抓出，普通排队即成立）；已由 1.27.7「排队输入锚定派发点」修复面翻红改写为
+ * 对话序断言（2026-12-12 用户令「新发现的修复」）——规则与完整矩阵见 s92。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -216,11 +217,10 @@ test('s91g 同回合多条 user 事件：撤回按回合整体生效；未撤回
   assert.equal(JSON.stringify(SessionLog.fromEvents('s91g-legacy', log.events.slice(0, 3)).deriveMessages()), legacy, '无叙事前缀投影不变')
 })
 
-test('s91h 登记事实（现状钉成可执行证据，非设计意图）：排队回合首个请求 = 自身输入先于上一回合回答、末条 assistant（0.24.0 批 A 验收反转探针抓出——既有缺陷，另立 1.27.7 处理，非本批范围）', () => {
+test('s91h 排队回合首个请求 = 对话序（1.27.7 修复面改写：原登记事实「自身输入先于上一回合回答、末条 assistant」已修——规则与矩阵见 s92）', () => {
   // 缺陷形态：排队输入在发出时刻落链（durability / 恢复面口径），链上位置早于正在执行回合的回答；投影
-  // 按链序出消息——排队回合的首个请求 = [上一问, 本问, 上一答]。D-47 只隔离「更晚排队的输入」，不改写
-  // 这一序。0.24.0 批 A 验收反转探针抓出（普通排队即成立）——本条把该事实钉成可执行证据，供 1.27.7
-  // 修复面翻红改写（锚定派发点）。
+  // 按链序出消息——排队回合的首个请求曾是 [上一问, 本问, 上一答]。D-47 只隔离「更晚排队的输入」，不改写
+  // 这一序。0.24.0 批 A 验收反转探针抓出（普通排队即成立）→ 1.27.7：派发前输入投影到派发点之后。
   const shape = (msgs: Array<{ role: string; content: unknown }>): unknown[] => msgs.map((m) => [m.role, m.content])
   const log = new SessionLog('s91h')
   log.append('user', 'user', 'T1', '问一')
@@ -233,15 +233,27 @@ test('s91h 登记事实（现状钉成可执行证据，非设计意图）：排
   const t2First = log.deriveMessages(undefined, { activeTurnId: 'T2' })
   assert.deepEqual(
     shape(t2First),
-    [['user', '问一'], ['user', '问二'], ['assistant', '答一']],
-    '登记事实：T2 首个请求 = 自身输入在上一回合回答之前、末条 assistant（缺陷形态——待 1.27.7 修复）',
+    [['user', '问一'], ['assistant', '答一'], ['user', '问二']],
+    'T2 首个请求：上一回合回答在前、自身输入殿后（末条 user）；更晚排队的「问三」仍被 D-47 隔离',
   )
   log.append('model', 'assistant', 'T2', '答二')
   close(log, 'T2')
   dispatch(log, 'T3')
   assert.deepEqual(
     shape(log.deriveMessages(undefined, { activeTurnId: 'T3' })),
-    [['user', '问一'], ['user', '问二'], ['user', '问三'], ['assistant', '答一'], ['assistant', '答二']],
-    '登记事实：T3 首个请求 = 三问在前两答在后（同形缺陷——真网关 wire 形态见 A 跑探针）',
+    [['user', '问一'], ['assistant', '答一'], ['user', '问二'], ['assistant', '答二'], ['user', '问三']],
+    'T3 首个请求：全程对话序',
+  )
+  // 对照：串行两轮（无排队）——排队回合的首个请求与之逐字节同形
+  const serial = new SessionLog('s91h-serial')
+  serial.append('user', 'user', 'T1', '问一')
+  serial.append('model', 'assistant', 'T1', '答一')
+  close(serial, 'T1')
+  serial.append('user', 'user', 'T2', '问二') // T1 收口之后才发出
+  dispatch(serial, 'T2')
+  assert.equal(
+    JSON.stringify(serial.deriveMessages(undefined, { activeTurnId: 'T2' })),
+    JSON.stringify(t2First),
+    '对照：串行 = 对话序，且与排队形态逐字节相等',
   )
 })

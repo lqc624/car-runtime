@@ -50,10 +50,83 @@ function isExecutionRecord(e: SessionEvent): boolean {
 }
 
 /**
- * 1.27.6（ZS-2）：撤回输入不出投影——已撤回回合（session/retract 单点规则）的 user 事件与 steerSkip
- * 同层过滤。撤回叙事在 user 事件之后追加：撤回前的请求快照重算逐字节不变（N1）；无叙事的链过滤谓词
- * 与 1.27.5 逐字节同形。
+ * 1.27.7（排队输入锚定派发点）：宿主调度叙事 turn/dispatch 判别（对象形态 system——桌面 runTurnAndClose
+ * 拾起回合执行时落链；恢复层 / 撤回面读同一叙事，判别口径一致：payload.type + 事件归属 turnId）。
  */
+function isDispatchNarrative(e: SessionEvent): boolean {
+  return e.kind === 'system' && (e.payload as { type?: unknown } | null)?.type === 'turn/dispatch'
+}
+
+/**
+ * 1.27.7（排队输入锚定派发点 / 2026-12-12 用户令「新发现的修复」——0.24.0 批 A 验收抓出的既有缺陷）：
+ * 把**已派发回合的派发前输入**投影到派发点之后。
+ *
+ * 缺陷形态：排队输入在发出时刻落链（durability / 恢复面口径——不改），链上位置早于正在执行回合的回答；
+ * 按链序出消息时排队回合的首个请求 = [上一问, 本问, 上一答]——自身输入排在上一回合回答之前、末条是
+ * assistant（对把末条 assistant 当 prefill 的提供方 = 续写上一回合的回答），装配注入行反倒排在本问之后。
+ * D-47 只隔离「更晚排队的输入」，不触及这一序。
+ *
+ * 规则（入参 = 已过 steerSkip / 撤回过滤的事件，链序；返回值 = 投影主循环的遍历序）：
+ *  - **派发前输入** = kind='user' 且 seq 早于本回合首个 turn/dispatch 叙事；派发之后落链的 user 事件
+ *    （引导进运行中的回合）不在此列——链序即对话序。
+ *  - **锚位** = 派发之后第一个「装配阶段之外」的事件之前——本回合的响应侧事件（usage / assistant /
+ *    toolCall / turnEnd…），或窗口期（首个响应落地前）落链的他回合输入；装配阶段事件（kind='system'
+ *    注入行与对象叙事、kind='compact'）不设锚。前缀内尚无此类事件（= 首个请求时刻）→ 前缀末尾。装配
+ *    注入行（turnId='system'，派发后由 prepare 钩子落链）先于锚位 → 排队回合的请求与「同一条消息串行
+ *    发送」逐字节同形（末条 user）；他回合的工具结果 / 授权留痕等不设锚（输入不插进工具对中间）。
+ *  - **压缩同口径**：折叠边界按锚位判——作答在保护段的回合，其输入也是活消息（修复前按输入自身 seq
+ *    判，排队期间触发压缩的输入在执行时被摘要吞掉）；作答已折叠的回合，输入随作答留在摘要里。
+ *  - **前缀的纯函数**：全部判据只读入参（调用方按前缀切片）——N1 逐快照自洽由构造保持。
+ *  - **兼容线**：无派发前输入的链（无 turn/dispatch 叙事、或叙事都在 user 事件之前）返回值与 1.27.6 的
+ *    过滤结果逐元素同序同引用；链上无叙事时调用方根本不进本函数（deriveMessages）。
+ */
+function anchorQueuedInputs(live: readonly SessionEvent[], compactedUpTo: number | undefined): SessionEvent[] {
+  const keep = (e: SessionEvent): boolean => compactedUpTo === undefined || e.seq >= compactedUpTo
+  const dispatchSeq = new Map<string, number>()
+  for (const e of live) {
+    if (isDispatchNarrative(e) && !dispatchSeq.has(e.turnId)) dispatchSeq.set(e.turnId, e.seq)
+  }
+  const isPreDispatchInput = (e: SessionEvent): boolean => e.kind === 'user' && e.seq < (dispatchSeq.get(e.turnId) ?? -1)
+  const anchored = new Set<string>()
+  for (const e of live) if (isPreDispatchInput(e)) anchored.add(e.turnId)
+  if (anchored.size === 0) return live.filter(keep)
+
+  // 锚位：派发之后第一个装配阶段之外的事件（本回合响应侧事件 / 窗口期落链的他回合输入）；未命中 = Infinity
+  const assemblyPhase = (e: SessionEvent): boolean => e.kind === 'system' || e.kind === 'compact'
+  const anchorPos = new Map<string, number>()
+  const awaiting = new Set<string>()
+  for (const e of live) {
+    if (e.seq === dispatchSeq.get(e.turnId) && anchored.has(e.turnId)) awaiting.add(e.turnId)
+    if (awaiting.size === 0) continue
+    const responseSide = !assemblyPhase(e)
+    for (const t of awaiting) {
+      if ((responseSide && e.turnId === t) || (e.kind === 'user' && e.turnId !== t)) {
+        anchorPos.set(t, e.seq)
+        awaiting.delete(t)
+      }
+    }
+  }
+  const before = new Map<number, SessionEvent[]>()
+  const tail: SessionEvent[] = []
+  const moved = new Set<number>()
+  for (const e of live) {
+    if (!isPreDispatchInput(e)) continue
+    const pos = anchorPos.get(e.turnId) ?? Infinity
+    if (pos !== Infinity && compactedUpTo !== undefined && pos < compactedUpTo) continue // 作答已折叠——输入随作答留在摘要里
+    moved.add(e.seq)
+    if (pos === Infinity) tail.push(e)
+    else (before.get(pos) ?? before.set(pos, []).get(pos)!).push(e)
+  }
+  const out: SessionEvent[] = []
+  for (const e of live) {
+    const pre = before.get(e.seq)
+    if (pre) out.push(...pre)
+    if (moved.has(e.seq) || !keep(e)) continue
+    out.push(e)
+  }
+  out.push(...tail)
+  return out
+}
 
 export interface ModelSnapshot {
   /** 快照对应日志前缀边界（事件数），断言时逐字节比对前缀投影 */
@@ -152,6 +225,10 @@ export class SessionLog {
    * 同层过滤（不进主循环 = 不触达思考隔断 / 响应组关闭等 user 事件副作用，「从未存在」语义）。撤回叙事在
    * user 事件之后追加：撤回前的请求快照前缀不含叙事，重算逐字节不变；无叙事的链 retracted 为空集，
    * 过滤谓词与 1.27.5 逐字节同形。
+   * 1.27.7（排队输入锚定派发点）：回合的**派发前输入**（排队消息——发出时刻落链）投影到派发点之后
+   *    （装配注入行之后、首个响应事件之前），排队回合的首个请求与串行发送逐字节同形（末条 user，不再以
+   *    assistant 结尾）；规则与兼容线见 anchorQueuedInputs。链上无 turn/dispatch 叙事 → 不进该函数，
+   *    投影与 1.27.6 逐字节一致。
    */
   deriveMessages(upTo?: number, opts?: { activeTurnId?: string }): Array<{ role: string; [k: string]: unknown }> {
     const scoped = upTo !== undefined ? this.events.slice(0, upTo) : this.events
@@ -180,7 +257,10 @@ export class SessionLog {
     const retracted = retractedTurnIds(scoped)
     const hidden = (e: SessionEvent): boolean =>
       (steerSkip?.(e) ?? false) || (retracted.size > 0 && e.kind === 'user' && retracted.has(e.turnId))
-    const projected = compactedUpTo !== undefined ? scoped.filter(e => e.seq >= compactedUpTo! && !hidden(e)) : scoped.filter(e => !hidden(e))
+    // 1.27.7：链上有 turn/dispatch 叙事才进锚定（无叙事链 = 下方 1.27.6 原表达式，逐字节不变）
+    const projected = scoped.some(isDispatchNarrative)
+      ? anchorQueuedInputs(scoped.filter(e => !hidden(e)), compactedUpTo)
+      : compactedUpTo !== undefined ? scoped.filter(e => e.seq >= compactedUpTo! && !hidden(e)) : scoped.filter(e => !hidden(e))
     // 1.27.4（S-08）：同 id 配对按**调用代次**（session/toolPairing 单点规则——恢复 / 结算 / 压缩
     // 同一函数）：结果归入其之前最近的同 id 调用，每代次投影自己的最后一条结果——同 id 跨回合
     // 重号不再吞前一代的结果（旧全局 lastSeq 只剩最后一代，前代 toolCall 无结果）。单代次链
