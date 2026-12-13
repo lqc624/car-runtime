@@ -52,3 +52,23 @@ export function providerUnreachable(detail: string, kind?: string): CarM8Error {
     kind,
   )
 }
+
+/**
+ * 1.27.8（请求时限面）：本地时限中止——单请求整体时限到点 / 流停顿。与 providerUnreachable 分家：
+ * 上游可达（还在出流 / 连接健在），是本地计时器切断了请求——文案不再报「不可达 / 重试耗尽」
+ * （批 B 真模型演练实证误归：本地 120s 到点、上游 200 正常，屏上却显示「模型服务暂时不可用」）。
+ * retryable：流停顿 = 可重试（网络抖动）；整体时限到点 = 不利原样重试（同参数必再撞线——放宽时限 /
+ * 关思考 / 换模型才是处置）。code 仍属 B080001 六位码家族（码表不动），slug 单列。
+ */
+export function requestTimeout(detail: string, kind: 'deadline-exceeded' | 'stream-stalled'): CarM8Error {
+  return new CarM8Error(
+    'B080001',
+    'CAR-E-LLM-TIMEOUT',
+    `LLM 请求时限到点：${detail}`,
+    kind === 'deadline-exceeded'
+      ? '单个模型请求超出时限，本轮已停止——可调高时限、关闭思考或换模型'
+      : '模型输出中途停顿（连续无数据），本轮已停止——可直接重试；反复出现请检查网络',
+    kind === 'stream-stalled',
+    kind,
+  )
+}

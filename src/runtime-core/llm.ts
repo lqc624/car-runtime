@@ -168,6 +168,12 @@ interface SsePostSpec {
   signal?: { aborted: boolean }
   timeoutMs: number
   firstByteMs: number
+  /**
+   * 1.27.8（请求时限面）：流停顿判定——首个响应字节之后连续 idleMs 无任何字节 = 本地中止（kind
+   * 'stream-stalled'）。缺省 undefined = 关（行为与 1.27.7 逐字节一致）。按**字节**计时不是按 chunk：
+   * SSE 注释行 / keep-alive 不产 chunk，但上游分明还活着。
+   */
+  idleMs?: number
   retries: number
   backoffMs: number[]
   sleep: (ms: number) => Promise<void>
@@ -236,8 +242,23 @@ async function* streamSsePost(spec: SsePostSpec, parse: (body: AsyncIterable<Uin
     const controller = new AbortController()
     const started = Date.now()
     let firstByteSeen = false
+    /** 1.27.8：本地计时器中止的来由——真连接断 / 4xx 仍走原细类，只有计时器切的单列 */
+    let localAbort: 'deadline' | 'stalled' | null = null
     const firstByteTimer = setTimeout(() => controller.abort(), spec.firstByteMs)
-    const overallTimer = setTimeout(() => controller.abort(), spec.timeoutMs)
+    const overallTimer = setTimeout(() => {
+      if (localAbort === null) localAbort = 'deadline'
+      controller.abort()
+    }, spec.timeoutMs)
+    // 1.27.8：停顿计时（字节级；键缺席 = 不装表 = 1.27.7 行为不变）
+    let idleTimer: ReturnType<typeof setTimeout> | null = null
+    const armIdle = (): void => {
+      if (spec.idleMs === undefined) return
+      if (idleTimer !== null) clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => {
+        if (localAbort === null) localAbort = 'stalled'
+        controller.abort()
+      }, spec.idleMs)
+    }
     try {
       const res = await spec.fetchImpl(spec.url, { ...payload, signal: controller.signal })
       if (res.status === 429 || res.status >= 500) throw new Retryable(`HTTP ${res.status}`)
@@ -250,8 +271,18 @@ async function* streamSsePost(spec: SsePostSpec, parse: (body: AsyncIterable<Uin
         return
       }
       if (!res.body) throw new Retryable('响应无 body 流')
+      const body = res.body
+      // 1.27.8：每收到一段字节即重置停顿表（注释行 / keep-alive 也算活着——见 S93-4）
+      const consumed = spec.idleMs === undefined
+        ? body
+        : (async function* () {
+            for await (const bytes of body) {
+              armIdle()
+              yield bytes
+            }
+          })()
       let sawFinish = false
-      for await (const chunk of parse(res.body)) {
+      for await (const chunk of parse(consumed)) {
         // D-19：chunk 间隙检查取消——abort 连接并静默收口（不产 error chunk，不违反
         // finishReason 不可变；上层 chatStep 以自身 signal 检查抛 TurnAborted）
         if (spec.signal?.aborted) { controller.abort(); return }
@@ -280,12 +311,23 @@ async function* streamSsePost(spec: SsePostSpec, parse: (body: AsyncIterable<Uin
         // 重试耗尽 → B080001（BD-04：消费方 runTurn 以 error 收口）；1.23-W1 细类 transport-exhausted
         throw providerUnreachable(`${(e as Error).name}: ${(e as Error).message}（尝试 ${attempt + 1}/${spec.retries + 1}，${Date.now() - started}ms）`, 'transport-exhausted')
       }
+      // 1.27.8（请求时限面）：本地计时器中止单列细类——上游可达（还在出流 / 连接健在），
+      // 不再以 stream-midbreak（连接真断）收口，turnEnd 文案也不再报「Provider 不可达/重试耗尽」
+      if (localAbort === 'deadline') {
+        yield { finishReason: 'error', error: { code: 'B080001', message: `单请求整体时限 ${spec.timeoutMs}ms 到点——本地中止（上游仍在出流；已收内容保留）`, kind: 'deadline-exceeded' } }
+        return
+      }
+      if (localAbort === 'stalled') {
+        yield { finishReason: 'error', error: { code: 'B080001', message: `流停顿——连续 ${spec.idleMs}ms 无数据（本地中止）`, kind: 'stream-stalled' } }
+        return
+      }
       // 流中途失败：已消费 chunk 不可重放 → error chunk 收口；1.23-W1 细类 stream-midbreak
       yield { finishReason: 'error', error: { code: 'B080001', message: `流中途失败：${(e as Error).message}`, kind: 'stream-midbreak' } }
       return
     } finally {
       clearTimeout(firstByteTimer)
       clearTimeout(overallTimer)
+      if (idleTimer !== null) clearTimeout(idleTimer)
     }
   }
 }
@@ -304,6 +346,8 @@ export interface OpenAICompatOptions {
   /** §3.5.4 基线：总 120s / 首字节 30s / 2 次退避 1s-2s（测试可注入缩短） */
   timeoutMs?: number
   firstByteMs?: number
+  /** 1.27.8（请求时限面）：流停顿判定（毫秒；缺省关——见 SsePostSpec.idleMs） */
+  idleMs?: number
   retries?: number
   backoffMs?: number[]
   /** 测试注入睡眠（退避可观测；缺省真实定时器） */
@@ -579,6 +623,7 @@ export function createOpenAICompatAdapter(opts: OpenAICompatOptions): LlmAdapter
         fetchImpl,
         signal: req.signal,
         timeoutMs, firstByteMs, retries, backoffMs, sleep,
+        ...(opts.idleMs !== undefined ? { idleMs: opts.idleMs } : {}),
       }, (body) => parseSseStream(body, req.model, id))
     },
   }
@@ -597,6 +642,8 @@ export interface AnthropicAdapterOptions {
   /** §3.5.4 基线：总 120s / 首字节 30s / 2 次退避 1s-2s（与 openai-compat 同款） */
   timeoutMs?: number
   firstByteMs?: number
+  /** 1.27.8（请求时限面）：流停顿判定（毫秒；缺省关——见 SsePostSpec.idleMs） */
+  idleMs?: number
   retries?: number
   backoffMs?: number[]
   sleep?: (ms: number) => Promise<void>
@@ -1008,6 +1055,7 @@ export function createAnthropicAdapter(opts: AnthropicAdapterOptions): LlmAdapte
         fetchImpl,
         signal: req.signal,
         timeoutMs, firstByteMs, retries, backoffMs, sleep,
+        ...(opts.idleMs !== undefined ? { idleMs: opts.idleMs } : {}),
       }, (body) => parseAnthropicSseStream(body, req.model, id))
     },
   }

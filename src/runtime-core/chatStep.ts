@@ -23,7 +23,7 @@ import type { RuntimeCore } from './llm.ts'
 import type { LlmUsage, ToolDefinition } from './types.ts'
 import { StreamRedactor } from './redaction.ts'
 import { scanSecrets } from '../security/secrets.ts'
-import { CarM8Error, providerUnreachable } from './errors.ts'
+import { CarM8Error, providerUnreachable, requestTimeout } from './errors.ts'
 
 export interface ChatStepOptions {
   core: RuntimeCore
@@ -315,6 +315,10 @@ export async function chatStep(opts: ChatStepOptions): Promise<ChatStepResult> {
   // error（含 aborted 映射）：以 B080001 抛出 → runTurn catch → turnEnd error 携带 detail（BD-04 收口）；
   // 1.23-W1（D-W1-2）：细类 kind 透传（error chunk 捕获的 errorKind；缺失 = 1.22 形态）
   if (stopReason === 'error') {
+    // 1.27.8（请求时限面）：本地时限中止（到点 / 停顿）单列错误面——上游可达，不是「不可达/重试耗尽」
+    if (errorKind === 'deadline-exceeded' || errorKind === 'stream-stalled') {
+      throw requestTimeout(errorDetail ?? 'provider 流被本地计时器中止', errorKind)
+    }
     throw providerUnreachable(errorDetail ?? 'provider 返回 error 终止（无附加说明）', errorKind)
   }
   return { stopReason: 'stop', ...(text ? { text } : {}), secretsRedacted }

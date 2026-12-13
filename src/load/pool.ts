@@ -284,6 +284,8 @@ export interface ModelPoolAssemblyOptions {
   fetchImpl?: typeof fetch
   timeoutMs?: number
   firstByteMs?: number
+  /** 1.27.8（请求时限面）：流停顿判定（毫秒；缺省关——成员适配器同口径） */
+  idleMs?: number
   retries?: number
   backoffMs?: number[]
   sleep?: (ms: number) => Promise<void>
@@ -311,6 +313,7 @@ export function assembleModelPool(opts: ModelPoolAssemblyOptions): {
           ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
           ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
           ...(opts.firstByteMs !== undefined ? { firstByteMs: opts.firstByteMs } : {}),
+          ...(opts.idleMs !== undefined ? { idleMs: opts.idleMs } : {}),
           ...(opts.retries !== undefined ? { retries: opts.retries } : {}),
           ...(opts.backoffMs !== undefined ? { backoffMs: opts.backoffMs } : {}),
           ...(opts.sleep ? { sleep: opts.sleep } : {}),
@@ -323,6 +326,7 @@ export function assembleModelPool(opts: ModelPoolAssemblyOptions): {
           ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
           ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
           ...(opts.firstByteMs !== undefined ? { firstByteMs: opts.firstByteMs } : {}),
+          ...(opts.idleMs !== undefined ? { idleMs: opts.idleMs } : {}),
           ...(opts.retries !== undefined ? { retries: opts.retries } : {}),
           ...(opts.backoffMs !== undefined ? { backoffMs: opts.backoffMs } : {}),
           ...(opts.sleep ? { sleep: opts.sleep } : {}),

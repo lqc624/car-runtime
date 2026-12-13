@@ -52,6 +52,10 @@ export interface LlmConfig {
   adapterId?: string
   maxTokens?: number
   allowEnvFallback?: boolean
+  /** 1.27.8（请求时限面）：单请求整体时限（毫秒；缺省 = 适配器缺省 120000——§3.5.4 基线；思考模型常撞线请调大） */
+  timeoutMs?: number
+  /** 1.27.8（请求时限面）：流停顿判定（毫秒；缺省键缺席 = 不判停顿——行为与 1.27.7 逐字节一致） */
+  idleMs?: number
   /** 1.14-S2（K-MP-2 / D-40）：历史压缩策略（阈值自动触发判定入参；立即压缩 API 独立可用） */
   compaction?: CompactionConfig
   /** 1.16-K3（D-K2-2）：子 Agent 配置（缺省 = 继承父会话模型锚点 Q-A2 + 宿主护栏常量 Q-A3） */
@@ -253,6 +257,9 @@ const rawSchema = z.object({
       .refine(v => Number.isFinite(v) && Number.isInteger(v) && v > 0, { message: '必须为正整数' })
       .optional(),
     allowEnvFallback: z.boolean({ invalid_type_error: '必须为布尔', required_error: '必须为布尔' }).optional(),
+    // 1.27.8（请求时限面）：单请求整体时限 / 流停顿判定（正整数毫秒；缺省 = 120s / 关）
+    timeoutMs: positiveInt().optional(),
+    idleMs: positiveInt().optional(),
     // 1.14-S2（K-MP-2 / D-40）：历史压缩策略（阈值事实计数，非 token 估算）；
     // 1.18-K5（D-51）：thresholdTokens = provider 报告事实维度（最近 usage 全上下文，非估算）
     compaction: z.object({
@@ -332,6 +339,8 @@ function parseCarConfig(raw: unknown): { config: CarConfig; error?: string } {
     if (d.llm.adapterId !== undefined) llm.adapterId = d.llm.adapterId
     if (d.llm.maxTokens !== undefined) llm.maxTokens = d.llm.maxTokens
     if (d.llm.allowEnvFallback !== undefined) llm.allowEnvFallback = d.llm.allowEnvFallback
+    if (d.llm.timeoutMs !== undefined) llm.timeoutMs = d.llm.timeoutMs
+    if (d.llm.idleMs !== undefined) llm.idleMs = d.llm.idleMs
     if (d.llm.compaction) {
       const cp: CompactionConfig = {}
       if (d.llm.compaction.enabled !== undefined) cp.enabled = d.llm.compaction.enabled
@@ -502,6 +511,9 @@ export function mergeLlmConfig(env: NodeJS.ProcessEnv, cfg: CarConfig, flags: { 
     ...(adapterId ? { adapterId } : {}),
     ...(maxTokens !== undefined ? { maxTokens } : {}),
     allowEnvFallback,
+    // 1.27.8（请求时限面）：声明层透传（适配器构造期取值；键缺席 = 适配器缺省 120s / 停顿关）
+    ...(cfg.llm?.timeoutMs !== undefined ? { timeoutMs: cfg.llm.timeoutMs } : {}),
+    ...(cfg.llm?.idleMs !== undefined ? { idleMs: cfg.llm.idleMs } : {}),
     // 1.20-K1（D-48 P2）：滚动断点声明层透传（cli 层按 flag > env > config 落运行时 env）
     ...(cfg.llm?.promptCache ? { promptCache: cfg.llm.promptCache } : {}),
   }

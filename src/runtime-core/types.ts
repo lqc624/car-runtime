@@ -56,6 +56,16 @@ export type LlmErrorKind =
   | 'context-limit-suspect'
   | 'unmapped-finish'
   | 'provider-stream-error'
+  /**
+   * 1.27.8（请求时限面）：单请求整体时限到点——本地计时器中止；上游可达且仍在出流（不是连接真断，
+   * 不与 stream-midbreak 混用）。已收到的内容照常保留；不建议原样重试（同参数必再撞线）。
+   */
+  | 'deadline-exceeded'
+  /**
+   * 1.27.8（请求时限面）：流中途停顿——首个字节之后连续 idleMs 无任何响应字节，本地中止（协议层
+   * 仍可能健在）。网络抖动可重试。
+   */
+  | 'stream-stalled'
 
 /**
  * 1.11-S1（D-33 / 计量设计 §3.1）：token 四分量归一化用量——跨 provider 可加总的库内口径

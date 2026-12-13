@@ -231,6 +231,9 @@ async function main(): Promise<number> {
           const assembly = assembleModelPool({
             pool: poolCfg,
             credentials: credService,
+            // 1.27.8（请求时限面）：时限声明透传（键缺席 = 成员适配器缺省）
+            ...(llm.timeoutMs !== undefined ? { timeoutMs: llm.timeoutMs } : {}),
+            ...(llm.idleMs !== undefined ? { idleMs: llm.idleMs } : {}),
             onDecide: d => log.append('runtime', 'routing', d.turnId ?? 'T0', {
               type: 'decide',
               selected: d.selected,
@@ -253,11 +256,20 @@ async function main(): Promise<number> {
             return 2
           }
           core.registerLlmAdapter(llm.adapterId === 'anthropic'
-            ? createAnthropicAdapter({ baseUrl: cfgBaseUrl, credentials: credService, provider: 'anthropic' })
+            ? createAnthropicAdapter({
+                baseUrl: cfgBaseUrl,
+                credentials: credService,
+                provider: 'anthropic',
+                // 1.27.8（请求时限面）：llm.timeoutMs / llm.idleMs（键缺席 = 适配器缺省 120s / 停顿关）
+                ...(llm.timeoutMs !== undefined ? { timeoutMs: llm.timeoutMs } : {}),
+                ...(llm.idleMs !== undefined ? { idleMs: llm.idleMs } : {}),
+              })
             : createOpenAICompatAdapter({
                 baseUrl: cfgBaseUrl,
                 credentials: credService,
                 provider: 'openai-compat',
+                ...(llm.timeoutMs !== undefined ? { timeoutMs: llm.timeoutMs } : {}),
+                ...(llm.idleMs !== undefined ? { idleMs: llm.idleMs } : {}),
               }), { default: true })
         }
         // MCP 工具进 turn（D-18）：--mcp <serverId>（可重复；server 启动规格在 car.config.json mcp.servers 登记）
