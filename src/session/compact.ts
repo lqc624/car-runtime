@@ -45,6 +45,23 @@
  *    其余键与配对不变；原始结果完整留在链上，叙事之前的快照仍见原文（N1 由构造保持）。只修剪
  *    超过 minChars 的成功结果（错误结果不动）；已折叠区间内的结果不动（已不出投影）；幂等。
  *    何时修剪由宿主决定（设计：只在触发线越过后）——内核不读窗口、不估 token。
+ *
+ * 1.30（K-5，《桌面端连续执行与可读进度-详细设计-2026-12-18》§13.13，2026-12-19 用户裁决 N3 立项）· 前序摘要合并
+ * ——任一时刻上下文里至多一份摘要。1.29 落地的形态是「各自顺延」：生效的是回合内摘要时，常规摘要 + 历次
+ * 回合内摘要逐份留在投影开头（每份封顶 4000 字符，压缩越频繁基线越高）；生效的是常规摘要时前序摘要整份
+ * 丢弃（1.14 起行为）。两条路径的摘要输入都只有本次折叠区间。K-5 全部 opt-in：
+ *  - **摘要器拿到前序摘要**：applyCompaction 选项 mergePriorSummaries——开启时按与投影同一判据（carriedSummariesOf）
+ *    算出当前活着的前序摘要，作为第二个参数交给 summarize(events, prior)。缺省确定性摘要器同形：合并头 +
+ *    前序摘要原文在前 + 本次折叠区间的事实摘要在后；合计封顶 MERGED_SUMMARY_MAX_CHARS——超出只截本次事实
+ *    部分并注明，**前序不截**（不丢信息优先；前序合计本身已超上限时事实部分为空）。不变量 = 合并后的摘要区
+ *    ≤ max(上限, 合并前的摘要区)——合并从不让上下文里的摘要变大（除非上限高于原摘要区）；
+ *  - **取代标记**：compact 载荷尾键 supersedes: number[] = 被取代的前序摘要的 seq（开启合并即带该键，无前序
+ *    = 空数组）；旧链没有这个键，投影不变。带 supersedes 的链被旧内核读取时所有摘要都显示（内容重复，不出错）；
+ *  - **投影取代规则**：收集前序摘要时跳过已被取代的（supersededSummarySeqs——scope 内全部 compact 的 supersedes
+ *    并集）。按快照自洽：取代它的那条摘要不在快照范围内时（atSeq 更早），旧摘要照常可见；
+ *  - **校验 fail-visible**：supersedes 不是数字数组、指向不存在或非 compact 的 seq、指向自身之后的 compact
+ *    （取代未来在逻辑上不成立——设计稿未列，落码补收）→ CAR-E-COMPACT-PAYLOAD；
+ *  - **出面**：liveSummaries(log)——当前活着的摘要（带 seq 与模式；宿主据此探测能力，1.29 及之前为 undefined）。
  */
 import type { SessionEvent, SessionLog } from './log.ts'
 import { pairToolCalls } from './toolPairing.ts'
@@ -123,6 +140,93 @@ function lastCompactedUpTo(log: SessionLog): number {
     if (typeof p.compactedUpTo === 'number' && p.compactedUpTo > last) last = p.compactedUpTo
   }
   return last
+}
+
+/** 1.30（K-5）：活着的前序摘要——seq = compact 事件 seq；mode 缺席 = 常规压缩的摘要 */
+export interface LiveSummary {
+  seq: number
+  mode?: 'in-turn'
+  summary: string
+}
+
+/** 1.30（K-5）：缺省确定性摘要器合并后的封顶（字符）——只截本次折叠的事实部分，前序摘要不截 */
+export const MERGED_SUMMARY_MAX_CHARS = 8000
+
+/**
+ * 已被取代的前序摘要 seq（scope 内全部 compact 事件的 supersedes 并集）+ fail-visible 校验：
+ * supersedes 不是数字数组 / 指向不存在或非 compact 的 seq / 指向自身之后的 compact → CAR-E-COMPACT-PAYLOAD。
+ * 无 compact 带 supersedes 键（1.29 及之前的链）= 空集，旧链投影不变。
+ */
+export function supersededSummarySeqs(scoped: readonly SessionEvent[]): Set<number> {
+  const compactSeqs = new Set<number>()
+  for (const e of scoped) if (e.kind === 'compact') compactSeqs.add(e.seq)
+  const superseded = new Set<number>()
+  for (const e of scoped) {
+    if (e.kind !== 'compact') continue
+    const declared = (e.payload ?? {}) as { supersedes?: unknown }
+    if (declared.supersedes === undefined) continue
+    const list = declared.supersedes
+    if (!Array.isArray(list) || !list.every((n) => typeof n === 'number' && Number.isInteger(n))) {
+      throw new Error(`CAR-E-COMPACT-PAYLOAD: compact 事件 seq=${e.seq} 的 supersedes 不是数字数组（投影拒绝——fail-visible）`)
+    }
+    for (const seq of list as number[]) {
+      if (seq >= e.seq || !compactSeqs.has(seq)) {
+        throw new Error(`CAR-E-COMPACT-PAYLOAD: compact 事件 seq=${e.seq} 的 supersedes 指向不存在、非 compact 或不在其前的 seq=${seq}（投影拒绝——fail-visible）`)
+      }
+      superseded.add(seq)
+    }
+  }
+  return superseded
+}
+
+/**
+ * 生效摘要 effective 之前还活着的前序摘要（投影出站序）——1.29「前序摘要顺延」的判据单点：自最近一条常规压缩起
+ * 依次收集（常规压缩重置、其后的回合内摘要逐条保留）。**不含** effective 自己，也不做取代过滤（调用方按
+ * supersededSummarySeqs 减去）；effective 是常规压缩时前序不出站，调用方不进本函数。
+ */
+export function carriedSummariesOf(scoped: readonly SessionEvent[], effective: SessionEvent): LiveSummary[] {
+  const carried: LiveSummary[] = []
+  for (const e of scoped) {
+    if (e.seq >= effective.seq) break
+    if (e.kind !== 'compact') continue
+    const pp = (e.payload ?? {}) as { summary?: unknown; mode?: unknown }
+    if (typeof pp.summary !== 'string' || !pp.summary.length) {
+      throw new Error(`CAR-E-COMPACT-PAYLOAD: compact 事件 seq=${e.seq} 缺有效 summary（前序摘要顺延拒绝——fail-visible）`)
+    }
+    if (pp.mode === 'in-turn') carried.push({ seq: e.seq, mode: 'in-turn', summary: pp.summary })
+    else carried.splice(0, carried.length, { seq: e.seq, summary: pp.summary })
+  }
+  return carried
+}
+
+/** scope（日志前缀）内当前活着的摘要——判别与投影同形：生效摘要 = scope 内最后一条 compact */
+function liveSummariesIn(scoped: readonly SessionEvent[]): LiveSummary[] {
+  let effective: SessionEvent | undefined
+  for (const e of scoped) if (e.kind === 'compact') effective = e
+  if (!effective) return []
+  const superseded = supersededSummarySeqs(scoped)
+  const p = (effective.payload ?? {}) as { summary?: unknown; compactedUpTo?: unknown; mode?: unknown; turnId?: unknown; compactedSteps?: unknown; keptInputs?: unknown }
+  if (typeof p.summary !== 'string' || !p.summary.length || typeof p.compactedUpTo !== 'number') {
+    throw new Error(`CAR-E-COMPACT-PAYLOAD: compact 事件 seq=${effective.seq} 缺有效 summary/compactedUpTo（liveSummaries 拒绝——fail-visible）`)
+  }
+  const live: LiveSummary[] = []
+  if (p.mode === 'in-turn') {
+    if (typeof p.turnId !== 'string' || !p.turnId || typeof p.compactedSteps !== 'number' || !Array.isArray(p.keptInputs) || !p.keptInputs.every((n) => typeof n === 'number')) {
+      throw new Error(`CAR-E-COMPACT-PAYLOAD: compact 事件 seq=${effective.seq} 为回合内模式但缺有效 turnId/compactedSteps/keptInputs（liveSummaries 拒绝——fail-visible）`)
+    }
+    for (const s of carriedSummariesOf(scoped, effective)) if (!superseded.has(s.seq)) live.push(s)
+  }
+  live.push({ seq: effective.seq, ...(p.mode === 'in-turn' ? { mode: 'in-turn' as const } : {}), summary: p.summary })
+  return live
+}
+
+/**
+ * liveSummaries：当前活着的摘要（带 seq 与模式；投影出站序 = 常规在前、回合内逐条、生效摘要最后）——与
+ * deriveMessages 出站的 system 摘要同一判据（carriedSummariesOf + 取代规则）。宿主据此探测内核能力
+ * （1.29 及之前为 undefined）、审计页 / doctor 展示；合并时 applyCompaction 交给摘要器的 prior 就是它。
+ */
+export function liveSummaries(log: SessionLog): LiveSummary[] {
+  return liveSummariesIn(log.events)
 }
 
 /**
@@ -299,8 +403,9 @@ export function planCompaction(log: SessionLog, opts: number | CompactionPlanOpt
 /** 确定性摘要（缺省生成器）：事实拼装（轮次意图 + 工具统计 + 收口状态），禁估算禁 LLM 依赖。
  *  1.27.6（ZS-2）：retracted = 已撤回回合集——其 user 输入不进摘要（摘要一经落链不可改写，撤回也无法
  *  把输入从摘要里摘出；折叠事件数 / seq 区间仍按真实折叠区间报）。
- *  1.29（K-2）：head 提供时替换缺省首行（回合内压缩的内核头行）。 */
-export function defaultSummarizer(events: readonly SessionEvent[], retracted: ReadonlySet<string> = new Set(), head?: string): string {
+ *  1.29（K-2）：head 提供时替换缺省首行（回合内压缩的内核头行）。
+ *  1.30（K-5）：prior = 活着的前序摘要——提供且非空时合并：合并头 + 前序原文在前 + 本次事实在后（mergePrior）。 */
+export function defaultSummarizer(events: readonly SessionEvent[], retracted: ReadonlySet<string> = new Set(), head?: string, prior: readonly LiveSummary[] = []): string {
   const cut = (v: unknown, n: number) => {
     const s = typeof v === 'string' ? v : JSON.stringify(v)
     return s.length > n ? s.slice(0, n) + '…' : s
@@ -329,7 +434,20 @@ export function defaultSummarizer(events: readonly SessionEvent[], retracted: Re
   if (endReasons.size) {
     lines.push(`turn 收口：${[...endReasons.entries()].map(([r, n]) => `${r} ×${n}`).join('、')}`)
   }
-  return lines.join('\n')
+  return mergePriorSummaries(lines.join('\n'), prior)
+}
+
+/**
+ * 1.30（K-5）：缺省确定性摘要器的合并形态——合并头 + 前序摘要原文在前（链序）+ 本次折叠的摘要在后。
+ * 封顶只截**本次**部分并注明；前序不截（不丢信息优先）——前序合计已占满上限时本次部分为空、只剩注记。
+ */
+function mergePriorSummaries(own: string, prior: readonly LiveSummary[]): string {
+  if (prior.length === 0) return own
+  const lead = `[合并摘要] 以下 ${prior.length} 份为此前留下的摘要（seq ${prior.map((p) => p.seq).join('、')}），原文保留；其后是本次折叠区间的事实概要。\n\n${prior.map((p) => p.summary).join('\n\n')}\n\n`
+  if (lead.length + own.length <= MERGED_SUMMARY_MAX_CHARS) return lead + own
+  const note = `…[本次折叠区间的事实概要已截断：合并后超出 ${MERGED_SUMMARY_MAX_CHARS} 字符]`
+  const budget = MERGED_SUMMARY_MAX_CHARS - lead.length - note.length
+  return lead + (budget > 0 ? own.slice(0, budget) : '') + note
 }
 
 /**
@@ -337,10 +455,13 @@ export function defaultSummarizer(events: readonly SessionEvent[], retracted: Re
  * summarize 缝：宿主可注入 LLM 摘要（返回非空字符串；缺省确定性生成器）。
  * opts.inTurn：回合内模式（见文件头）——compact 事件多带 mode / turnId / compactedSteps / keptInputs 四个
  * 尾键；事件归属仍为 opts.turnId ?? 'compaction'（不混入回合级扫描）。
+ * opts.mergePriorSummaries（1.30 / K-5）：开启时先取当前活着的前序摘要（liveSummaries 同一判据），作为第二个
+ * 参数交给 summarize(events, prior)，compact 事件多带尾键 supersedes（被取代的前序摘要 seq）；不开 = 摘要器
+ * 只收一个实参、不写该键，与 1.29 逐字节一致。
  */
 export function applyCompaction(
   log: SessionLog,
-  opts: { protectLastTurns?: number; turnId?: string; summarize?: (events: readonly SessionEvent[]) => string; inTurn?: InTurnCompaction } = {},
+  opts: { protectLastTurns?: number; turnId?: string; summarize?: (events: readonly SessionEvent[], prior: readonly LiveSummary[]) => string; inTurn?: InTurnCompaction; mergePriorSummaries?: boolean } = {},
 ): SessionEvent {
   const plan = planCompaction(log, { protectLastTurns: opts.protectLastTurns ?? 4, inTurn: opts.inTurn })
   // 1.27.6（ZS-2）：摘要输入剔除已撤回输入（集合取全链——撤回叙事可能落在折叠区间之后）。
@@ -356,7 +477,14 @@ export function applyCompaction(
     const live = kept.size ? `；其中 ${kept.size} 条保留为原文——本回合的用户原话、常驻注入与尚未执行的排队消息见其后的消息，不在本摘要内` : ''
     head = `[回合内压缩摘要] 回合 ${plan.inTurn.turnId} ${folded}（折叠事件 ${plan.events.length} 条，seq ${plan.events[0]?.seq ?? 0}–${plan.events.at(-1)?.seq ?? 0}${live}）。以下为被折叠内容的概要：`
   }
-  const body = opts.summarize ? opts.summarize(base) : defaultSummarizer(base, retracted, head)
+  // 1.30（K-5）：开启合并 = 先取当前活着的前序摘要（与投影同一判据），交给摘要器并写 supersedes；不开 = 空数组、不写键
+  const merge = opts.mergePriorSummaries === true
+  const prior = merge ? liveSummariesIn(log.events) : []
+  const body = opts.summarize
+    ? merge
+      ? opts.summarize(base, prior)
+      : (opts.summarize as (events: readonly SessionEvent[]) => string)(base) // 不开合并 = 只传一个实参（1.29 调用形态）
+    : defaultSummarizer(base, retracted, head, prior)
   // fail-visible 校验落在摘要器的产物上（加头之前）——回合内头行不得把空摘要撑成非空
   if (typeof body !== 'string' || !body.trim().length) {
     throw new Error(`CAR-E-COMPACT-SUMMARY: 摘要生成产物为空（fail-visible，禁静默折叠空摘要）`)
@@ -368,6 +496,7 @@ export function applyCompaction(
     compactedTurns: plan.compactedTurns,
     compactedEvents: plan.events.length,
     ...(plan.inTurn ? { mode: 'in-turn', turnId: plan.inTurn.turnId, compactedSteps: plan.inTurn.compactedSteps, keptInputs: plan.inTurn.keptInputs } : {}),
+    ...(merge ? { supersedes: prior.map((p) => p.seq) } : {}),
   })
 }
 

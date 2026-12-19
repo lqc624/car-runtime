@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs'
 import { decodeLogBuffer, splitJsonlLines } from './format.ts'
 import { pairToolCalls } from './toolPairing.ts'
 import { retractedTurnIds } from './retract.ts'
-import { inTurnKeptSeqs, pruneReplacement, TOOL_PRUNE_TYPE } from './compact.ts'
+import { carriedSummariesOf, inTurnKeptSeqs, pruneReplacement, supersededSummarySeqs, TOOL_PRUNE_TYPE } from './compact.ts'
 
 export type EventKind = 'user' | 'assistant' | 'toolCall' | 'toolResult' | 'turnEnd' | 'goalUpdate' | 'hostRaw' | 'fork' | 'system' | 'usage' | 'compact' | 'routing' | 'memory' | 'thinking' // M3-S11 加法扩展：多宿主归一化降级通道（pattern 未命中留痕，零静默）；M5-DEC4 加法扩展：跨宿主 fork 标记事件；1.4-S2 加法扩展：system prompt 落链（§3.5.5：新模型可见输入 = 新事件类型）；1.11-S2 加法扩展：usage 计量事实（D-33，actor='runtime'、model_visible=0 不进模型消息流，deriveMessages 不投影）；六值 TurnEndReason 不变；1.14-S2 加法扩展（K-MP-2 / D-40）：历史压缩事件（actor='runtime'，append-only 只追加——payload={summary, compactedUpTo, ...}，投影按 compactedUpTo 前缀折叠为摘要，原事件链不改写）；1.14-S4 加法扩展（K-POOL-1 / D-42）：模型池路由决策（actor='runtime'，payload.type='decide'，selected/reason/retries/attempts——禁静默换模型；model_visible=0 不进模型消息流，deriveMessages 不投影——同 usage 纪律）；1.15-S1 加法扩展（K-MEM-1 / D-46）：白盒记忆操作事件（actor='user' 宿主代理用户操作，turnId='memory' 会话级标识同 'compaction' 先例，payload.type='write'|'edit'|'delete'|'rollback'——审计链同源差异化面，链即版本库〔rollback 恢复数据源=链上 payload.before/after 全文〕；model_visible=0 不进模型消息流——记忆注入走宿主装配层 system ctx 行，deriveMessages 不投影）；1.21 加法扩展（R-TOKENHUB-1 / D-T2）：thinking 事件（actor='model'，payload=thinking 原文禁改写，meta={signature?, redacted?, secretsRedacted?}——先于 assistant/toolCall 落链；投影 = 同 turn 首个 toolCall 消息附加回传（工具环 reasoning_content 契约，Anthropic thinking+tool_use 规范同款）；standalone/隔断/跨 turn 不投影；无 thinking 事件链投影逐字节不变；1.22 加法扩展（1.22 迭代规划 D-B1）：多块语义——一块一事件（多块链每事件 meta.blockIndex=块序，单块链 meta 与 1.21 逐字节同形），投影单块 = 1.21 三元组、多块 = blocks 数组（D-B2，消费方 toAnthropic 双形态展开）；1.24-W2 加法扩展（Q-W2 / D-W2-1）：system kind payload.type='settlement' 回合结算回执（actor='runtime'，一 turn 一张——closeTurn〔turnEnd 之前〕与 recoverInterrupted 补记两产出点，字段见 loop/settlement.ts，CAR_SETTLEMENT=off 可关；model_visible=0 白名单不投影同 usage 纪律））；
 export type Actor = 'user' | 'model' | 'plugin' | 'runtime'
@@ -243,6 +243,11 @@ export class SessionLog {
    * 1.29（K-3）工具结果修剪：tool/prune 叙事（对象形态 system，自身不出站）指向的 toolResult 在原位换成
    *    「前 head + 标记 + 后 tail」（compact.pruneReplacement）；叙事晚于目标落链 → 修剪之前的快照前缀不含
    *    叙事，仍见原文（N1 由构造保持）。无修剪叙事的链逐字节不变。
+   * 1.30（K-5）前序摘要合并：compact 载荷尾键 supersedes（被取代的前序摘要的 seq）——收集前序摘要时跳过已被
+   *    取代的（compact.supersededSummarySeqs：scope 内全部 compact 的 supersedes 并集 + fail-visible 校验）；
+   *    「前序摘要顺延」的判据收进 compact.carriedSummariesOf（与 liveSummaries / 合并时的前序计算同一单点）。
+   *    按快照自洽：取代它的那条摘要不在快照范围内时（atSeq 更早），旧摘要照常可见。无 supersedes 键的链
+   *    （1.29 及之前）逐字节不变。
    */
   deriveMessages(upTo?: number, opts?: { activeTurnId?: string }): Array<{ role: string; [k: string]: unknown }> {
     const scoped = upTo !== undefined ? this.events.slice(0, upTo) : this.events
@@ -258,21 +263,18 @@ export class SessionLog {
         throw new Error(`CAR-E-COMPACT-PAYLOAD: compact 事件 seq=${compactEvent.seq} 缺有效 summary/compactedUpTo（投影拒绝——fail-visible）`)
       }
       compactedUpTo = cp.compactedUpTo // 折叠边界 = payload 声明的前缀边界（非 compact 事件自身 seq）
+      // 1.30（K-5）：取代标记——scope 内任一 compact 的 supersedes 坏载荷都拒绝（常规生效时前序虽不出站，坏载荷不静默）；
+      // 无 compact 带该键（1.29 及之前的链）= 空集，下方表达式不变
+      const superseded = supersededSummarySeqs(scoped)
       if (cp.mode === 'in-turn') {
         if (typeof cp.turnId !== 'string' || !cp.turnId || typeof cp.compactedSteps !== 'number' || !Array.isArray(cp.keptInputs) || !cp.keptInputs.every((n) => typeof n === 'number')) {
           throw new Error(`CAR-E-COMPACT-PAYLOAD: compact 事件 seq=${compactEvent.seq} 为回合内模式但缺有效 turnId/compactedSteps/keptInputs（投影拒绝——fail-visible）`)
         }
         kept = inTurnKeptSeqs(scoped, { turnId: cp.turnId, compactedUpTo, keptInputs: cp.keptInputs as number[] })
-        // 前序摘要顺延：自最近一条常规压缩起依次收集（常规压缩重置，其后的回合内摘要逐条保留）
-        for (const e of scoped) {
-          if (e.seq >= compactEvent.seq) break
-          if (e.kind !== 'compact') continue
-          const pp = (e.payload ?? {}) as { summary?: unknown; mode?: unknown }
-          if (typeof pp.summary !== 'string' || !pp.summary.length) {
-            throw new Error(`CAR-E-COMPACT-PAYLOAD: compact 事件 seq=${e.seq} 缺有效 summary（前序摘要顺延拒绝——fail-visible）`)
-          }
-          if (pp.mode === 'in-turn') carriedSummaries.push(pp.summary)
-          else carriedSummaries = [pp.summary]
+        // 前序摘要顺延：自最近一条常规压缩起依次收集（常规压缩重置，其后的回合内摘要逐条保留）；
+        // 1.30（K-5）：已被取代的（supersedes）跳过
+        for (const s of carriedSummariesOf(scoped, compactEvent)) {
+          if (!superseded.has(s.seq)) carriedSummaries.push(s.summary)
         }
       }
     }

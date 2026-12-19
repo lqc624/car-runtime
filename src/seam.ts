@@ -104,6 +104,15 @@
  * 负面清单（不出面）：defaultSummarizer（策略内部件——宿主经 applyCompaction 的 summarize 缝可达）、
  * inTurnKeptSeqs / pruneReplacement（plan 与投影共用的内部单点）、TOOL_PRUNE_TYPE 常量（随 ToolPrunePayload
  * 类型语义可达）。
+ * 加法登记：1.30.0 —— 前序摘要合并 K-5（2026-12-19 用户裁决 N3 立项；设计稿 §13.13，S95）：liveSummaries 出面
+ * （当前活着的摘要，带 seq 与模式——与投影出站的 system 摘要同一判据；宿主据此探测能力：1.29 及之前为
+ * undefined）+ LiveSummary 类型。语义登记（零符号加法）：applyCompaction 新增可选项 mergePriorSummaries——
+ * 开启时活着的前序摘要作为第二个参数交给 summarize(events, prior)，compact 事件多带尾键 supersedes（被取代的
+ * 前序摘要 seq）；投影收集前序摘要时跳过已被取代的（按快照自洽——atSeq 早于取代标记时旧摘要照常可见）；
+ * supersedes 坏载荷 CAR-E-COMPACT-PAYLOAD fail-visible。兼容线：不开该选项时 compact 载荷键集、摘要器实参个数
+ * 与投影同 1.29 逐字节一致；旧链（无 supersedes 键）投影不变。
+ * 负面清单（不出面）：MERGED_SUMMARY_MAX_CHARS / supersededSummarySeqs / carriedSummariesOf（投影与合并共用的
+ * 内部单点——语义经 liveSummaries 与 applyCompaction 可达）。
  */
 export { SessionLog, loadSessionLog, deriveSessionId, type SessionEvent, type EventKind, type Actor } from './session/log.ts'
 export { SessionFileStore } from './session/store.ts'
@@ -134,7 +143,8 @@ export { loadPlugins, ReloadManager, type LoadReportVO, type LoadPluginsResult, 
 export { verifyPluginFile, type SignatureGateOptions, type SigGateResult } from './load/sigGate.ts'
 // —— 1.14.1（B2 前置补出面）：K-MP-2 压缩行为 API + K-POOL-1 池装配行为 API（1.14 消费面完成）——
 // 1.29.0：+ pruneToolResults（K-3 工具结果修剪写入点）/ planCompaction（K-2 折叠区间规划）与回合内压缩类型
-export { shouldCompact, applyCompaction, planCompaction, pruneToolResults, type CompactionConfig, type CompactionPlan, type InTurnCompaction, type ToolPrunePayload, type ToolPruneTarget } from './session/compact.ts'
+// 1.30.0：+ liveSummaries（K-5 前序摘要合并——当前活着的摘要）与 LiveSummary 类型
+export { shouldCompact, applyCompaction, planCompaction, pruneToolResults, liveSummaries, type CompactionConfig, type CompactionPlan, type InTurnCompaction, type ToolPrunePayload, type ToolPruneTarget, type LiveSummary } from './session/compact.ts'
 export { assembleModelPool, probePoolMember, type PoolMember, type PoolMemberHealth, type RoutingDecision, type RoutingAttempt } from './load/pool.ts'
 // —— 1.15.0（K-MEM-1 / D-46）：白盒记忆面 +（K-STEER-1 / D-47）：引导消息排队扫描 ——
 export { MemoryStore, loadMemoryForInjection, type MemoryEntry, type MemoryOp, type MemoryEventPayload, type MemoryInjectionResult } from './memory/store.ts'
