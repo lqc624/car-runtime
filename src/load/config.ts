@@ -44,6 +44,8 @@ export interface CompactionConfig {
   thresholdTokens?: number
   /** 保护最近 N 个 turn 不折叠；缺省 4 */
   protectLastTurns?: number
+  /** 1.29（Q-CR11 / CR 设计 §13.3）：触发比例（0 与 1 之间）——比例线 = 窗口 × ratio，缺省 0.8；内核只校验透传（见 compact.ts 同名字段） */
+  thresholdRatio?: number
 }
 
 export interface LlmConfig {
@@ -270,6 +272,10 @@ const rawSchema = z.object({
         .refine(v => Number.isInteger(v) && v > 0, { message: '必须为正整数' }).optional(),
       protectLastTurns: z.number({ invalid_type_error: '必须为正整数', required_error: '必须为正整数' })
         .refine(v => Number.isInteger(v) && v > 0, { message: '必须为正整数' }).optional(),
+      // 1.29（Q-CR11 默认建议「开放」/ CR 设计 §13.3）：触发比例（0 与 1 之间的小数）——比例线 = 窗口 × ratio。
+      // 内核只校验与透传（窗口真值在宿主装配层；显式 thresholdTokens 压过比例线）；缺省缺席 = 调用方自取缺省
+      thresholdRatio: z.number({ invalid_type_error: '必须是 0 与 1 之间的小数', required_error: '必须是 0 与 1 之间的小数' })
+        .refine(v => Number.isFinite(v) && v > 0 && v < 1, { message: '必须是 0 与 1 之间的小数' }).optional(),
     }).strict().optional(),
     // 1.16-K3（D-K2-2）：子 Agent 配置（model 独立锚点 + 护栏上限；空对象无意义显式拒——禁静默 no-op）
     subagent: z.object({
@@ -347,6 +353,7 @@ function parseCarConfig(raw: unknown): { config: CarConfig; error?: string } {
       if (d.llm.compaction.thresholdEvents !== undefined) cp.thresholdEvents = d.llm.compaction.thresholdEvents
       if (d.llm.compaction.thresholdTokens !== undefined) cp.thresholdTokens = d.llm.compaction.thresholdTokens
       if (d.llm.compaction.protectLastTurns !== undefined) cp.protectLastTurns = d.llm.compaction.protectLastTurns
+      if (d.llm.compaction.thresholdRatio !== undefined) cp.thresholdRatio = d.llm.compaction.thresholdRatio
       llm.compaction = cp
     }
     if (d.llm.subagent) {

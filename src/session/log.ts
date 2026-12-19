@@ -12,6 +12,7 @@ import { readFileSync } from 'node:fs'
 import { decodeLogBuffer, splitJsonlLines } from './format.ts'
 import { pairToolCalls } from './toolPairing.ts'
 import { retractedTurnIds } from './retract.ts'
+import { inTurnKeptSeqs, pruneReplacement, TOOL_PRUNE_TYPE } from './compact.ts'
 
 export type EventKind = 'user' | 'assistant' | 'toolCall' | 'toolResult' | 'turnEnd' | 'goalUpdate' | 'hostRaw' | 'fork' | 'system' | 'usage' | 'compact' | 'routing' | 'memory' | 'thinking' // M3-S11 加法扩展：多宿主归一化降级通道（pattern 未命中留痕，零静默）；M5-DEC4 加法扩展：跨宿主 fork 标记事件；1.4-S2 加法扩展：system prompt 落链（§3.5.5：新模型可见输入 = 新事件类型）；1.11-S2 加法扩展：usage 计量事实（D-33，actor='runtime'、model_visible=0 不进模型消息流，deriveMessages 不投影）；六值 TurnEndReason 不变；1.14-S2 加法扩展（K-MP-2 / D-40）：历史压缩事件（actor='runtime'，append-only 只追加——payload={summary, compactedUpTo, ...}，投影按 compactedUpTo 前缀折叠为摘要，原事件链不改写）；1.14-S4 加法扩展（K-POOL-1 / D-42）：模型池路由决策（actor='runtime'，payload.type='decide'，selected/reason/retries/attempts——禁静默换模型；model_visible=0 不进模型消息流，deriveMessages 不投影——同 usage 纪律）；1.15-S1 加法扩展（K-MEM-1 / D-46）：白盒记忆操作事件（actor='user' 宿主代理用户操作，turnId='memory' 会话级标识同 'compaction' 先例，payload.type='write'|'edit'|'delete'|'rollback'——审计链同源差异化面，链即版本库〔rollback 恢复数据源=链上 payload.before/after 全文〕；model_visible=0 不进模型消息流——记忆注入走宿主装配层 system ctx 行，deriveMessages 不投影）；1.21 加法扩展（R-TOKENHUB-1 / D-T2）：thinking 事件（actor='model'，payload=thinking 原文禁改写，meta={signature?, redacted?, secretsRedacted?}——先于 assistant/toolCall 落链；投影 = 同 turn 首个 toolCall 消息附加回传（工具环 reasoning_content 契约，Anthropic thinking+tool_use 规范同款）；standalone/隔断/跨 turn 不投影；无 thinking 事件链投影逐字节不变；1.22 加法扩展（1.22 迭代规划 D-B1）：多块语义——一块一事件（多块链每事件 meta.blockIndex=块序，单块链 meta 与 1.21 逐字节同形），投影单块 = 1.21 三元组、多块 = blocks 数组（D-B2，消费方 toAnthropic 双形态展开）；1.24-W2 加法扩展（Q-W2 / D-W2-1）：system kind payload.type='settlement' 回合结算回执（actor='runtime'，一 turn 一张——closeTurn〔turnEnd 之前〕与 recoverInterrupted 补记两产出点，字段见 loop/settlement.ts，CAR_SETTLEMENT=off 可关；model_visible=0 白名单不投影同 usage 纪律））；
 export type Actor = 'user' | 'model' | 'plugin' | 'runtime'
@@ -79,9 +80,12 @@ function isDispatchNarrative(e: SessionEvent): boolean {
  *  - **前缀的纯函数**：全部判据只读入参（调用方按前缀切片）——N1 逐快照自洽由构造保持。
  *  - **兼容线**：无派发前输入的链（无 turn/dispatch 叙事、或叙事都在 user 事件之前）返回值与 1.27.6 的
  *    过滤结果逐元素同序同引用；链上无叙事时调用方根本不进本函数（deriveMessages）。
+ *  - **1.29（K-2）回合内压缩**：kept = 保留为原文的事件 seq（compact.inTurnKeptSeqs 同一集合）——它们虽在
+ *    折叠边界之前仍是活消息；活动回合的派发前输入落在折叠区间内时不随作答折叠（作答的后半段仍在保护段），
+ *    照常锚定到装配注入之后。kept 缺席 = 1.27.7 表达式原样。
  */
-function anchorQueuedInputs(live: readonly SessionEvent[], compactedUpTo: number | undefined): SessionEvent[] {
-  const keep = (e: SessionEvent): boolean => compactedUpTo === undefined || e.seq >= compactedUpTo
+function anchorQueuedInputs(live: readonly SessionEvent[], compactedUpTo: number | undefined, kept?: ReadonlySet<number>): SessionEvent[] {
+  const keep = (e: SessionEvent): boolean => (kept?.has(e.seq) ?? false) || compactedUpTo === undefined || e.seq >= compactedUpTo
   const dispatchSeq = new Map<string, number>()
   for (const e of live) {
     if (isDispatchNarrative(e) && !dispatchSeq.has(e.turnId)) dispatchSeq.set(e.turnId, e.seq)
@@ -112,7 +116,7 @@ function anchorQueuedInputs(live: readonly SessionEvent[], compactedUpTo: number
   for (const e of live) {
     if (!isPreDispatchInput(e)) continue
     const pos = anchorPos.get(e.turnId) ?? Infinity
-    if (pos !== Infinity && compactedUpTo !== undefined && pos < compactedUpTo) continue // 作答已折叠——输入随作答留在摘要里
+    if (pos !== Infinity && compactedUpTo !== undefined && pos < compactedUpTo && !kept?.has(e.seq)) continue // 作答已折叠——输入随作答留在摘要里
     moved.add(e.seq)
     if (pos === Infinity) tail.push(e)
     else (before.get(pos) ?? before.set(pos, []).get(pos)!).push(e)
@@ -229,18 +233,58 @@ export class SessionLog {
    *    （装配注入行之后、首个响应事件之前），排队回合的首个请求与串行发送逐字节同形（末条 user，不再以
    *    assistant 结尾）；规则与兼容线见 anchorQueuedInputs。链上无 turn/dispatch 叙事 → 不进该函数，
    *    投影与 1.27.6 逐字节一致。
+   * 1.29（K-2）回合内压缩：生效的 compact 事件带 mode='in-turn' 时——
+   *    ① **前序摘要顺延**：最近一条常规压缩的摘要 + 其后各条回合内摘要逐条出站（常规压缩仍只出最后一条）。
+   *       不顺延的后果：回合开始前折叠了十几轮历史的那份摘要，会在回合中途被回合内摘要顶掉；
+   *    ② **保留为原文**：本回合用户原话 / 常驻注入 / 排队输入（compact.inTurnKeptSeqs 同一集合）作为活消息
+   *       进入投影流——位置沿用链序与锚定规则，不另起炉灶；
+   *    ③ 载荷缺回合内必需键（turnId / compactedSteps / keptInputs）→ CAR-E-COMPACT-PAYLOAD fail-visible。
+   *    mode 缺席 = 1.28 表达式原样（旧链逐字节不变）。
+   * 1.29（K-3）工具结果修剪：tool/prune 叙事（对象形态 system，自身不出站）指向的 toolResult 在原位换成
+   *    「前 head + 标记 + 后 tail」（compact.pruneReplacement）；叙事晚于目标落链 → 修剪之前的快照前缀不含
+   *    叙事，仍见原文（N1 由构造保持）。无修剪叙事的链逐字节不变。
    */
   deriveMessages(upTo?: number, opts?: { activeTurnId?: string }): Array<{ role: string; [k: string]: unknown }> {
     const scoped = upTo !== undefined ? this.events.slice(0, upTo) : this.events
     let compactEvent: SessionEvent | undefined
     for (const e of scoped) { if (e.kind === 'compact') compactEvent = e } // last-wins
     let compactedUpTo: number | undefined
+    // 1.29（K-2）：回合内压缩专有状态——缺省压缩两者保持缺席（下方表达式与 1.28 同形）
+    let kept: Set<number> | undefined
+    let carriedSummaries: string[] = []
     if (compactEvent) {
-      const cp = (compactEvent.payload ?? {}) as { summary?: unknown; compactedUpTo?: unknown }
+      const cp = (compactEvent.payload ?? {}) as { summary?: unknown; compactedUpTo?: unknown; mode?: unknown; turnId?: unknown; compactedSteps?: unknown; keptInputs?: unknown }
       if (typeof cp.summary !== 'string' || !cp.summary.length || typeof cp.compactedUpTo !== 'number') {
         throw new Error(`CAR-E-COMPACT-PAYLOAD: compact 事件 seq=${compactEvent.seq} 缺有效 summary/compactedUpTo（投影拒绝——fail-visible）`)
       }
       compactedUpTo = cp.compactedUpTo // 折叠边界 = payload 声明的前缀边界（非 compact 事件自身 seq）
+      if (cp.mode === 'in-turn') {
+        if (typeof cp.turnId !== 'string' || !cp.turnId || typeof cp.compactedSteps !== 'number' || !Array.isArray(cp.keptInputs) || !cp.keptInputs.every((n) => typeof n === 'number')) {
+          throw new Error(`CAR-E-COMPACT-PAYLOAD: compact 事件 seq=${compactEvent.seq} 为回合内模式但缺有效 turnId/compactedSteps/keptInputs（投影拒绝——fail-visible）`)
+        }
+        kept = inTurnKeptSeqs(scoped, { turnId: cp.turnId, compactedUpTo, keptInputs: cp.keptInputs as number[] })
+        // 前序摘要顺延：自最近一条常规压缩起依次收集（常规压缩重置，其后的回合内摘要逐条保留）
+        for (const e of scoped) {
+          if (e.seq >= compactEvent.seq) break
+          if (e.kind !== 'compact') continue
+          const pp = (e.payload ?? {}) as { summary?: unknown; mode?: unknown }
+          if (typeof pp.summary !== 'string' || !pp.summary.length) {
+            throw new Error(`CAR-E-COMPACT-PAYLOAD: compact 事件 seq=${e.seq} 缺有效 summary（前序摘要顺延拒绝——fail-visible）`)
+          }
+          if (pp.mode === 'in-turn') carriedSummaries.push(pp.summary)
+          else carriedSummaries = [pp.summary]
+        }
+      }
+    }
+    // 1.29（K-3）：修剪叙事索引（seq → 头尾长度）；无叙事 = 空表，下方 toolResult 出站表达式不变
+    const prunes = new Map<number, { headChars: number; tailChars: number }>()
+    for (const e of scoped) {
+      if (e.kind !== 'system' || (e.payload as { type?: unknown } | null)?.type !== TOOL_PRUNE_TYPE) continue
+      const pp = (e.payload ?? {}) as { headChars?: unknown; tailChars?: unknown; targets?: unknown }
+      if (typeof pp.headChars !== 'number' || typeof pp.tailChars !== 'number' || !Array.isArray(pp.targets)) continue
+      for (const t of pp.targets) {
+        if (t && typeof t.seq === 'number') prunes.set(t.seq, { headChars: pp.headChars, tailChars: pp.tailChars })
+      }
     }
     // 1.15-S2 投影隔离（D-47）：活跃 turn 首事件 seq 之后落链的他 turn user 事件 → 跳过
     let steerSkip: ((e: SessionEvent) => boolean) | undefined
@@ -258,9 +302,12 @@ export class SessionLog {
     const hidden = (e: SessionEvent): boolean =>
       (steerSkip?.(e) ?? false) || (retracted.size > 0 && e.kind === 'user' && retracted.has(e.turnId))
     // 1.27.7：链上有 turn/dispatch 叙事才进锚定（无叙事链 = 下方 1.27.6 原表达式，逐字节不变）
+    // 1.29（K-2）：kept 在场时保留为原文的事件也算活区间（kept 缺席 = 1.27.7 表达式原样）
+    const inLiveRegion = (e: SessionEvent): boolean =>
+      (kept !== undefined && kept.has(e.seq)) || compactedUpTo === undefined || e.seq >= compactedUpTo
     const projected = scoped.some(isDispatchNarrative)
-      ? anchorQueuedInputs(scoped.filter(e => !hidden(e)), compactedUpTo)
-      : compactedUpTo !== undefined ? scoped.filter(e => e.seq >= compactedUpTo! && !hidden(e)) : scoped.filter(e => !hidden(e))
+      ? anchorQueuedInputs(scoped.filter(e => !hidden(e)), compactedUpTo, kept)
+      : compactedUpTo !== undefined ? scoped.filter(e => inLiveRegion(e) && !hidden(e)) : scoped.filter(e => !hidden(e))
     // 1.27.4（S-08）：同 id 配对按**调用代次**（session/toolPairing 单点规则——恢复 / 结算 / 压缩
     // 同一函数）：结果归入其之前最近的同 id 调用，每代次投影自己的最后一条结果——同 id 跨回合
     // 重号不再吞前一代的结果（旧全局 lastSeq 只剩最后一代，前代 toolCall 无结果）。单代次链
@@ -274,6 +321,8 @@ export class SessionLog {
       if (typeof id === 'string') lastSeqById.set(id, e.seq)
     }
     const out: Array<{ role: string; [k: string]: unknown }> = []
+    // 1.29（K-2）：回合内压缩——前序摘要逐条顺延在生效摘要之前（缺省压缩 carriedSummaries 为空）
+    for (const s of carriedSummaries) out.push({ role: 'system', content: s })
     if (compactEvent) out.push({ role: 'system', content: ((compactEvent.payload as { summary: string }).summary) })
     // 1.21（R-TOKENHUB-1 / D-T3）→ 1.22（D-B2 多块）：thinking 投影——同 turn 内 thinking 事件
     // （一块一事件）按序聚合为块列表，附加到首个后续 toolCall 消息：单块 = 1.21 三元组形态
@@ -381,7 +430,9 @@ export class SessionLog {
           } else if (lastSeqById.get(id) !== e.seq) continue // 纯孤儿结果：前缀内 last-wins（1.6-S1 兼容线）
         }
         // 1.27.5（D-A2d）：响应组开启期间缓冲（同响应的兄弟 toolCall 先于全部结果出站）；组外结果原位出站
-        ;(groupTurn !== null ? groupResults : out).push({ role: 'toolResult', content: e.payload })
+        // 1.29（K-3）：被修剪叙事指向的结果原位换成裁剪后的内容（无叙事 = 原载荷同引用出站）
+        const pruned = prunes.get(e.seq)
+        ;(groupTurn !== null ? groupResults : out).push({ role: 'toolResult', content: pruned ? pruneReplacement(e.payload, pruned) : e.payload })
       }
     }
     closeGroup()

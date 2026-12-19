@@ -164,6 +164,28 @@ export async function runTurn(opts: {
    * 缺省缺席 = 既有行为逐字节不变。
    */
   prepare?: () => void | Promise<void>
+  /**
+   * 1.29（K-1 / S94，《桌面端连续执行与可读进度-详细设计-2026-12-18》§13.4·§13.7）：步前检查钩子——
+   * **每一步**的请求快照之前执行（装配钩子之后；ctx.step = 即将执行的步序，从 1 起）。钩子内落链的事件
+   * 进入该步请求（N1 逐快照自洽）——上下文压力检查必须排在这里：模型回调收到请求时再落压缩事件，
+   * 实际发出的请求就与此前留下的快照不一致。超窗重试（recover）重跑同一步时钩子再执行一次。
+   * 抛错**不收口回合**（回合进行中的压缩失败只告警——与回合开始前的装配钩子相反）：吞掉并置位，
+   * turnEnd 带尾键 beforeStepFailed:true（仅钩子失败过的回合出现；既有形态零新键）。两个例外按取消
+   * 语义走：钩子抛 TurnAborted → aborted 收口；异步钩子执行期间 signal 翻转 → 不再发出请求，
+   * 循环头按 aborted（before-request）收口。循环头已取消的回合不执行钩子。
+   * 同步返回的钩子不让出（首个请求与不传钩子时同拍——宿主既有时序不变）；返回 Promise 才等待。
+   * 缺省缺席 = 既有行为逐字节不变。
+   */
+  beforeStep?: (ctx: { step: number }) => void | Promise<void>
+  /**
+   * 1.29（K-4 / S94，§13.8）：超窗恢复回调。某一步的模型请求以 CarM8Error 且 kind='context-limit-suspect'
+   * （疑似上下文超限）失败时，内核先调用本回调再决定是否收口：返回 true = 上下文确实缩小了 →
+   * **重试同一步**（步数计数不变，beforeStep 再执行一次），turnEnd 带尾键 contextRetry:1；返回非 true
+   * 或自身抛错 → 按现状以 error 收口（kind 不变，不被回调错误顶替）。每回合至多重试 1 次；非超窗错误
+   * 不触发。不重放副作用：失败发生在模型请求阶段，这一步还没有派发任何工具调用。
+   * 缺省缺席 = 超窗仍以 error 收口（钉在旧内核上的降级形态）。
+   */
+  recover?: (err: unknown) => boolean | void | Promise<boolean | void>
 }): Promise<TurnResult> {
   const { log, turnId, model, tools, preset = {}, signal } = opts
   const maxSteps = preset.maxSteps ?? 32
@@ -175,6 +197,11 @@ export async function runTurn(opts: {
   // 缺省=未采集向后兼容）；reason 保持 meta 首键，usage 恒为加法尾键
   // 1.24-W2（D-W2-2）：turnEnd 之前先落 settlement 结算回执（turnEnd 保持终止标记语义；
   // hints 仅 terminate 收口传递 stopRequested——不落 turnEnd meta，D-W2-4）
+  // 1.29（K-1 / K-4）：beforeStepFailed / contextRetry 为条件尾键（仅对应事件发生过的回合出现，
+  // 位置在 usage 之后——既有键序不变）
+  let beforeStepFailed = false
+  let recoverUsed = false // K-4：重试名额（每回合 1 个，调用恢复回调时即占用）
+  let contextRetry = 0 // K-4：确实重试过（恢复回调返回 true）才落 turnEnd 尾键
   const closeTurn = (meta: Record<string, unknown>, hints?: { stopRequested?: boolean }) => {
     const usage = turnUsageFrom(log, turnId)
     // 1.18.2-K8（R-K7-2）：计量缺失 fail-visible——商汤网关实测 20% 概率 message_delta
@@ -186,6 +213,8 @@ export async function runTurn(opts: {
     return log.append('runtime', 'turnEnd', turnId, null, {
       ...meta,
       ...(usage ? { usage } : hasAssistant ? { usageMissing: true } : {}),
+      ...(beforeStepFailed ? { beforeStepFailed: true } : {}),
+      ...(contextRetry ? { contextRetry } : {}),
     })
   }
 
@@ -316,10 +345,50 @@ export async function runTurn(opts: {
         }
       }
       steps++
+      // 1.29（K-1）：步前检查钩子——请求快照之前，每步一次。抛错不收口回合（置位 → turnEnd 尾键）；
+      // TurnAborted = 取消语义照常上抛；异步钩子期间被取消 → 不发请求，循环头收口
+      if (opts.beforeStep) {
+        // 同步钩子不让出（await void 也会让出一个微任务）——首个请求与不传钩子时同拍，宿主既有时序
+        // （发送的同一拍请求已在途）不因挂了步前检查而改变；返回 Promise 才等待
+        let pending: void | Promise<void>
+        try {
+          pending = opts.beforeStep({ step: steps })
+          if (pending) await pending
+        } catch (e) {
+          if (e instanceof TurnAborted) throw e
+          beforeStepFailed = true
+        }
+        if (signal?.aborted) {
+          steps--
+          continue
+        }
+      }
       // 1.15-S2（K-STEER-1 / D-47）：快照带活跃 turn 口径——与请求投影（chatStep 内
       // activeTurnId 过滤）同构，N1 逐快照自洽；无引导事件时与 1.14.1 逐字节一致
       log.snapshotModelRequest({ activeTurnId: turnId }) // agent-loop 集成点：请求时快照（N1）
-      const step = await model()
+      let step: ModelStep
+      try {
+        step = await model()
+      } catch (e) {
+        // 1.29（K-4）：疑似超窗 → 先交恢复回调；返回 true = 上下文确实缩小 → 重试同一步（步数不变）。
+        // 名额在调用回调时即占用（回调抛错 / 返回非 true / 重试后仍超窗都按现状 error 收口），
+        // 原错误原样上抛——不被回调错误顶替，kind 保持 context-limit-suspect
+        if (opts.recover && !recoverUsed && e instanceof CarM8Error && e.kind === 'context-limit-suspect') {
+          recoverUsed = true
+          let recovered = false
+          try {
+            recovered = (await opts.recover(e)) === true
+          } catch {
+            recovered = false
+          }
+          if (recovered) {
+            contextRetry = 1
+            steps--
+            continue
+          }
+        }
+        throw e
+      }
 
       if (step.stopReason === 'error') {
         const seq = closeTurn({ reason: 'error' }).seq

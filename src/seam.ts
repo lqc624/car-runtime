@@ -87,6 +87,23 @@
  *   摘要吞掉）。既有符号语义变更、零符号加法（seam 计数不变）；判别读宿主 turn/dispatch 叙事（恢复层 /
  *   撤回面同源）。兼容线：无叙事的链投影逐字节不变；含叙事且含排队回合的链（桌面 0.23.0 起）新请求的
  *   历史重排为对话序——链不改写（append-only 不破），模型可见历史与修复前实际发出的请求不一致，显式登记。
+ * 加法登记：1.29.0 —— 回合内压缩内核加法（2026-12-19 用户令「回合内压缩（内核 4 项加法）…开工」；
+ * 《桌面端连续执行与可读进度-详细设计-2026-12-18》§13.10 K-1~K-4，S94）：pruneToolResults 出面（工具结果
+ * 修剪的唯一写入点——追加 tool/prune 对象形态 system 叙事〔payload.type 先例，EventKind 零新增〕，投影在原位
+ * 把结果换成「前 head + 标记 + 后 tail」，原始结果不改写）+ planCompaction 出面（折叠区间规划，纯函数零落链——
+ * 宿主为回合内压缩准备模型生成的检查点摘要时，先取折叠区间与保留集合 inTurn.keptSeqs）+ 4 类型
+ * （CompactionPlan / InTurnCompaction / ToolPrunePayload / ToolPruneTarget）。
+ * 语义登记（零符号加法）：runTurn 新增可选 beforeStep 钩子（每一步请求快照之前执行；抛错不收口回合，
+ * turnEnd 尾键 beforeStepFailed；同步返回的钩子不让出——首个请求与不传钩子时同拍）与 recover 回调
+ * （context-limit-suspect 失败先交宿主恢复，返回 true 重试同一步，每回合至多 1 次，turnEnd 尾键 contextRetry）；
+ * planCompaction / applyCompaction 支持回合内模式（inTurn：保护活动回合最近 N 步；本回合用户原话 / 常驻注入 /
+ * 折叠区间内的排队输入保留为原文；compact 事件尾键 mode / turnId / compactedSteps / keptInputs；投影 = 前序摘要
+ * 顺延 + 回合内摘要 + 保留原文的事件）；shouldCompact 跳过 payload.purpose='compaction' 的用量（摘要请求不计入
+ * 压力事实）。
+ * 兼容线：不传新钩子、链上无 mode='in-turn' 与 tool/prune 事件时，runTurn 收口形态与投影同 1.28 逐字节一致。
+ * 负面清单（不出面）：defaultSummarizer（策略内部件——宿主经 applyCompaction 的 summarize 缝可达）、
+ * inTurnKeptSeqs / pruneReplacement（plan 与投影共用的内部单点）、TOOL_PRUNE_TYPE 常量（随 ToolPrunePayload
+ * 类型语义可达）。
  */
 export { SessionLog, loadSessionLog, deriveSessionId, type SessionEvent, type EventKind, type Actor } from './session/log.ts'
 export { SessionFileStore } from './session/store.ts'
@@ -116,7 +133,8 @@ export { exportForensicsBundle, verifyBundle, type ForensicsBundle, type ExportM
 export { loadPlugins, ReloadManager, type LoadReportVO, type LoadPluginsResult, type LoadPluginsOptions, type LoadStage, type StageStatus, type PeerConflictChain } from './load/report.ts'
 export { verifyPluginFile, type SignatureGateOptions, type SigGateResult } from './load/sigGate.ts'
 // —— 1.14.1（B2 前置补出面）：K-MP-2 压缩行为 API + K-POOL-1 池装配行为 API（1.14 消费面完成）——
-export { shouldCompact, applyCompaction, type CompactionConfig } from './session/compact.ts'
+// 1.29.0：+ pruneToolResults（K-3 工具结果修剪写入点）/ planCompaction（K-2 折叠区间规划）与回合内压缩类型
+export { shouldCompact, applyCompaction, planCompaction, pruneToolResults, type CompactionConfig, type CompactionPlan, type InTurnCompaction, type ToolPrunePayload, type ToolPruneTarget } from './session/compact.ts'
 export { assembleModelPool, probePoolMember, type PoolMember, type PoolMemberHealth, type RoutingDecision, type RoutingAttempt } from './load/pool.ts'
 // —— 1.15.0（K-MEM-1 / D-46）：白盒记忆面 +（K-STEER-1 / D-47）：引导消息排队扫描 ——
 export { MemoryStore, loadMemoryForInjection, type MemoryEntry, type MemoryOp, type MemoryEventPayload, type MemoryInjectionResult } from './memory/store.ts'
