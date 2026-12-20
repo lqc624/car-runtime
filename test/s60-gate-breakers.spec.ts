@@ -10,6 +10,8 @@
  *    no-dispatch 成对落链（error='repeated-identical-failure: breaker tripped (no dispatch)'）
  *    + blocked + gate='repeatFailureBreaker' + signature；时间戳/长 hex 归一后仍同签名；
  *    异签名放行（探索合法）；成功派发重置连击；unknown tool 同为失败面。
+ *  - G9 · 1.30.1：预检须同工具**且同参数**（argsSignature：键序无关 + 空白折叠）——同签名连击后换参数 =
+ *    放行（子 Agent 改对路径的重试不再被拦）；换键序 / 多空格仍判同参数；换参数后连击照常推进。
  *  - G10 矩阵单一事实表：readonly/confirm/full × readonly 类/write 类 × 被拒后 × 收口。
  */
 import { test } from 'node:test'
@@ -155,6 +157,114 @@ test('S60/G9: unknown tool 同为失败面——第 3 次叫错工具名被拦',
   assert.equal(results.length, 3)
   assert.equal(results[2]!.payload.error, 'repeated-identical-failure: breaker tripped (no dispatch)')
   assert.equal(turnEndMeta(log)['gate'], 'repeatFailureBreaker')
+})
+
+// ==================== G9 · 1.30.1：预检须同参数 ====================
+
+/** 模型脚本（带参数）：参数签名用例——按序吐 toolUse 批（每批一调用），脚本尽 = stop */
+function scriptedArgs(steps: Array<{ tool: string; args: Record<string, unknown> } | { text: string }>) {
+  let i = 0
+  return async (): Promise<ModelStep> => {
+    const s = steps[i++] ?? { text: 'done' }
+    if ('tool' in s) return { stopReason: 'toolUse', toolCalls: [{ id: 'c' + i, tool: s.tool, args: s.args }] }
+    return { stopReason: 'stop', text: s.text }
+  }
+}
+
+const noDispatch = (log: SessionLog): number =>
+  log.events.filter(e => e.kind === 'toolResult').filter(e => (e.payload as { error?: string }).error === 'repeated-identical-failure: breaker tripped (no dispatch)').length
+
+test('S60/G9（1.30.1）: 同签名连击后换参数 = 放行——同路径连败 2 次后改对路径的重试照常派发并成功', async () => {
+  // 桌面长任务实战（2026-12-20）子链 monitorA 实录：fs_read spider-douyin/monitor.py ×2 ENOENT →
+  // 改 fs_read monitor.py 被 no-dispatch 拦下，回合 blocked、整段调研报废
+  const log = new SessionLog()
+  const seen: string[] = []
+  const fsRead = readTool(async (args) => {
+    const path = (args as { path: string }).path
+    seen.push(path)
+    if (path !== 'monitor.py') throw new Error("ENOENT: no such file or directory, stat 'monitor.py'")
+    return 'content'
+  })
+  const r = await runTurn({
+    log, turnId: 'T', tools: new Map([['fs_read', fsRead]]),
+    model: scriptedArgs([
+      { tool: 'fs_read', args: { path: 'spider-douyin/monitor.py' } },
+      { tool: 'fs_read', args: { path: 'spider-douyin/monitor.py' } },
+      { tool: 'fs_read', args: { path: 'monitor.py' } },
+      { text: 'end' },
+    ]),
+  })
+  assert.equal(r.reason, 'completed', '改对路径的重试不再被熔断')
+  assert.deepEqual(seen, ['spider-douyin/monitor.py', 'spider-douyin/monitor.py', 'monitor.py'], '3 次全部派发')
+  assert.equal(turnEndMeta(log)['gate'], undefined, '无 gate 键')
+})
+
+test('S60/G9（1.30.1）: 参数签名键序无关 + 空白折叠——同一组参数换键序 / 多空格仍判同参数（照样熔断）', async () => {
+  const log = new SessionLog()
+  let calls = 0
+  const boom = readTool(async () => { calls++; throw new Error('boom') })
+  const r = await runTurn({
+    log, turnId: 'T', tools: new Map([['f', boom]]),
+    model: scriptedArgs([
+      { tool: 'f', args: { a: 'x  y', b: 1 } },
+      { tool: 'f', args: { b: 1, a: 'x y' } },
+      { tool: 'f', args: { b: 1, a: 'x y' } },
+      { text: 'end' },
+    ]),
+  })
+  assert.equal(r.reason, 'blocked')
+  assert.equal(calls, 2, '第 3 次（同参数换键序 / 空白折叠后相同）不再派发')
+  assert.equal(turnEndMeta(log)['gate'], 'repeatFailureBreaker')
+})
+
+test('S60/G9（1.30.1）: 换参数后连击照常推进——新参数这组再败到阈值同样被拦；同参数的基准形态不漂移', async () => {
+  const log = new SessionLog()
+  const seen: number[] = []
+  const f = readTool(async (args) => { const p = (args as { p: number }).p; seen.push(p); throw new Error('same') })
+  const r = await runTurn({
+    log, turnId: 'T', tools: new Map([['f', f]]),
+    model: scriptedArgs([
+      { tool: 'f', args: { p: 1 } }, { tool: 'f', args: { p: 1 } }, // 连击 2
+      { tool: 'f', args: { p: 2 } }, // 换参数 → 放行（连击 3，最近失败的参数 = p:2）
+      { tool: 'f', args: { p: 2 } }, // 与最近一次失败同参数且连击达阈值 → 拦
+      { text: 'end' },
+    ]),
+  })
+  assert.equal(r.reason, 'blocked')
+  assert.deepEqual(seen, [1, 1, 2], '第 4 次（同最近一次失败的参数）不再派发')
+  assert.equal(noDispatch(log), 1)
+  assert.equal(turnEndMeta(log)['gate'], 'repeatFailureBreaker')
+})
+
+test('S60/G9（1.30.1）: 成功派发重置连击与参数签名；unknown tool 换参数同样放行', async () => {
+  // 成功重置：p:1 ×2 败（连击 2）→ p:2 成功（重置）→ p:1 败 ×2（重新连击 2，都派发）→ 第 3 次拦
+  let log = new SessionLog()
+  let seen: number[] = []
+  let r = await runTurn({
+    log, turnId: 'T', tools: new Map([['f', readTool(async (args) => {
+      const p = (args as { p: number }).p
+      seen.push(p)
+      if (p !== 2) throw new Error('same')
+      return 'ok'
+    })]]),
+    model: scriptedArgs([
+      { tool: 'f', args: { p: 1 } }, { tool: 'f', args: { p: 1 } },
+      { tool: 'f', args: { p: 2 } },
+      { tool: 'f', args: { p: 1 } }, { tool: 'f', args: { p: 1 } }, { tool: 'f', args: { p: 1 } },
+      { text: 'end' },
+    ]),
+  })
+  assert.equal(r.reason, 'blocked')
+  assert.deepEqual(seen, [1, 1, 2, 1, 1], '成功后连击清零——其后 p:1 的前两次照常派发，第 3 次才拦')
+  // unknown tool：同名连错 2 次后换了参数 → 仍放行（照常报 unknown tool，不是 no-dispatch）
+  log = new SessionLog()
+  seen = []
+  r = await runTurn({
+    log, turnId: 'T', tools: new Map(),
+    model: scriptedArgs([{ tool: 'nope', args: { a: 1 } }, { tool: 'nope', args: { a: 1 } }, { tool: 'nope', args: { a: 2 } }, { text: 'end' }]),
+  })
+  assert.equal(r.reason, 'completed', '换参数的 unknown tool 调用照常派发（交回模型）')
+  assert.equal(noDispatch(log), 0)
 })
 
 // ==================== G10：档位矩阵单一事实表 ====================

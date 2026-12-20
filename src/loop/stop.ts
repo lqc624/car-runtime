@@ -26,6 +26,24 @@ export type SideEffect = 'readonly' | 'write'
 export interface ToolCall { id: string; tool: string; args: Record<string, unknown> }
 
 /**
+ * 1.30.1（G9 参数签名）：工具调用的参数签名——键序无关的规范化 JSON + 空白折叠。同一组参数换个键序 /
+ * 多个空格仍是同一组；参数值变了（换路径、换命令）= 不同签名。G9 熔断预检据此判「同一次失败的重试」。
+ */
+function argsSignature(args: unknown): string {
+  const canon = (v: unknown): unknown =>
+    Array.isArray(v)
+      ? v.map(canon)
+      : v !== null && typeof v === 'object'
+        ? Object.fromEntries(Object.keys(v as Record<string, unknown>).sort().map((k) => [k, canon((v as Record<string, unknown>)[k])]))
+        : v
+  try {
+    return JSON.stringify(canon(args) ?? null).replace(/\s+/g, ' ')
+  } catch {
+    return String(args)
+  }
+}
+
+/**
  * M-10（安全复核 2026-11-29 P1）· toolCall 落链前 args 脱敏（K-FS-4 同红线：链上不得进密钥原文）：
  * args 逐 string 叶子过 redactSecrets（模型面/链面同源——投影进后续模型历史即脱敏形态）；
  * 命中数 > 0 时 meta.secretsInArgs 计数（thinking 块 secretsRedacted 同口径——审计可数不静默）。
@@ -100,8 +118,9 @@ export interface TurnPreset {
   denyBreaker?: number
   /**
    * 1.17-K4（D-50 / G9）：重复失败熔断——失败签名（tool + 归一化错误串）同 turn 连续 ≥ N 后，
-   * 下一次同签名不再派发（成对补记 no-dispatch 事件）并收口 blocked（gate:'repeatFailureBreaker'）。
+   * 下一次**同工具同参数**不再派发（成对补记 no-dispatch 事件）并收口 blocked（gate:'repeatFailureBreaker'）。
    * 异签名放行（允许探索，禁撞墙）；成功派发重置连击。缺省 2；0 = 关。
+   * 1.30.1：预检还须同参数（argsSignature）——参数变了 = 换了做法，放行。
    */
   repeatFailureBreaker?: number
 }
@@ -229,15 +248,18 @@ export async function runTurn(opts: {
   // G9 失败签名连击（turn 级）：成功派发重置；授权拒绝不重置（拒绝 ≠ 探索进展）
   let lastSignature: string | null = null
   let lastFailureTool: string | null = null
+  /** 1.30.1：最近一次失败的参数签名（熔断预检的同参数判据——见 argsSignature） */
+  let lastFailureArgs: string | null = null
   let signatureStreak = 0
   /** 失败签名 = tool + 归一化错误串（去空白/时间戳/长 hex id、截断 200——确定性好比对） */
   const failureSignature = (tool: string, err: string) =>
     (tool + ':' + err.replace(/\s+/g, ' ').replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z?/g, '<ts>').replace(/\b[0-9a-f]{8,}\b/g, '<id>')).slice(0, 200)
-  const advanceStreak = (tool: string, err: string) => {
+  const advanceStreak = (tool: string, err: string, args: unknown) => {
     const sig = failureSignature(tool, err)
     if (sig === lastSignature) signatureStreak++
     else { lastSignature = sig; signatureStreak = 1 }
     lastFailureTool = tool
+    lastFailureArgs = argsSignature(args)
   }
 
   const executeBatch = async (calls: ToolCall[]): Promise<{ concludesTurn: boolean; concludesAll: boolean; terminateVotes: number; terminateAll: boolean; finalized: number; denies: number; breakerTripped: string | null }> => {
@@ -259,8 +281,11 @@ export async function runTurn(opts: {
       // G9（D-50）熔断预检：同签名连击已达阈值且本次同工具 → 不再派发（错误串须派发方知，
       // 预检口径 = 同工具紧邻重试——换工具探索不受影响；换参数异错误的甄别发生在 streak < 阈值期）。
       // 未派发也成对落链（与取消补记同纪律——日志无缺口），breakerTripped 交主循环收口。
+      // 1.30.1（桌面长任务实战缺口五）：预检还须**同参数**——此前只认工具名：子 Agent 同路径连败 2 次后
+      // 改对路径的那次重试被拦（子链回合 blocked，整段调研报废）。参数变了 = 放行；它若以同签名再败，
+      // 连击照常推进（新参数这一组再败到阈值同样被拦）。
       // 位置在 def 查找前：unknown tool 连击（def 缺失分支 continue）同样要被拦
-      if (repeatFailureBreaker > 0 && signatureStreak >= repeatFailureBreaker && lastFailureTool === call.tool) {
+      if (repeatFailureBreaker > 0 && signatureStreak >= repeatFailureBreaker && lastFailureTool === call.tool && argsSignature(call.args) === lastFailureArgs) {
         log.append('runtime', 'toolResult', turnId, {
           id: call.id,
           error: 'repeated-identical-failure: breaker tripped (no dispatch)',
@@ -272,7 +297,7 @@ export async function runTurn(opts: {
       if (!def) {
         log.append('plugin', 'toolResult', turnId, { id: call.id, error: `unknown tool "${call.tool}"` })
         // G9：unknown tool 同为失败面（模型反复叫错工具名 = 撞墙形态之一）
-        advanceStreak(call.tool, `unknown tool "${call.tool}"`)
+        advanceStreak(call.tool, `unknown tool "${call.tool}"`, call.args)
         continue
       }
       // 权限门（F4 集成点）：write 类在 readonly/confirm 模式需放行；1.13.0（K-FS-1）：
@@ -306,8 +331,8 @@ export async function runTurn(opts: {
       log.append('plugin', 'toolResult', turnId, { id: call.id, result, ...(toolError ? { error: toolError } : {}) })
       // G9 连击推进：同签名 streak++，异签名重开（允许探索——换参数后不同错误 = 不同签名）；
       // 成功派发重置（拒绝不重置——拒绝 ≠ 探索进展）
-      if (toolError) advanceStreak(call.tool, toolError)
-      else { lastSignature = null; lastFailureTool = null; signatureStreak = 0 }
+      if (toolError) advanceStreak(call.tool, toolError, call.args)
+      else { lastSignature = null; lastFailureTool = null; lastFailureArgs = null; signatureStreak = 0 }
       finalized++
       if (def.concludesTurn) { concludesTurn = true; concludesVotes++ }
       if (def.terminate) terminateVotes++
