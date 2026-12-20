@@ -199,21 +199,23 @@ test('S60/G9（1.30.1）: 同签名连击后换参数 = 放行——同路径连
   assert.equal(turnEndMeta(log)['gate'], undefined, '无 gate 键')
 })
 
-test('S60/G9（1.30.1）: 参数签名键序无关 + 空白折叠——同一组参数换键序 / 多空格仍判同参数（照样熔断）', async () => {
+test('S60/G9（1.30.1）: 参数签名键序无关 + 空白折叠——同一组参数换键序 / 多空格 / 嵌套与数组元素键序仍判同参数（照样熔断）', async () => {
+  // 1.30.1 变异批增强：原序列是 A→B→B——第 3 次与第 2 次逐字相同，哪怕键序 / 空白 / 嵌套 / 数组完全不规范化也照样熔断
+  // （变异 K09/K10/K11/K12/K14 存活）。改为 A→B→A 交替形态：只有规范化全成立，第 3 次才判同参数被拦。
   const log = new SessionLog()
   let calls = 0
   const boom = readTool(async () => { calls++; throw new Error('boom') })
   const r = await runTurn({
     log, turnId: 'T', tools: new Map([['f', boom]]),
     model: scriptedArgs([
-      { tool: 'f', args: { a: 'x  y', b: 1 } },
-      { tool: 'f', args: { b: 1, a: 'x y' } },
-      { tool: 'f', args: { b: 1, a: 'x y' } },
+      { tool: 'f', args: { a: 'x  y', b: 1, nested: { y: 1, x: 2 }, list: [{ b: 1, a: 2 }] } },
+      { tool: 'f', args: { list: [{ a: 2, b: 1 }], nested: { x: 2, y: 1 }, b: 1, a: 'x y' } },
+      { tool: 'f', args: { a: 'x  y', b: 1, nested: { y: 1, x: 2 }, list: [{ b: 1, a: 2 }] } },
       { text: 'end' },
     ]),
   })
   assert.equal(r.reason, 'blocked')
-  assert.equal(calls, 2, '第 3 次（同参数换键序 / 空白折叠后相同）不再派发')
+  assert.equal(calls, 2, '第 3 次（同参数：顶层/嵌套/数组键序互换 + 空白折叠后同一签名）不再派发')
   assert.equal(turnEndMeta(log)['gate'], 'repeatFailureBreaker')
 })
 
@@ -236,7 +238,7 @@ test('S60/G9（1.30.1）: 换参数后连击照常推进——新参数这组再
   assert.equal(turnEndMeta(log)['gate'], 'repeatFailureBreaker')
 })
 
-test('S60/G9（1.30.1）: 成功派发重置连击与参数签名；unknown tool 换参数同样放行', async () => {
+test('S60/G9（1.30.1）: 成功派发重置连击与参数签名；unknown tool 换参数放行、同参数再败仍被拦', async () => {
   // 成功重置：p:1 ×2 败（连击 2）→ p:2 成功（重置）→ p:1 败 ×2（重新连击 2，都派发）→ 第 3 次拦
   let log = new SessionLog()
   let seen: number[] = []
@@ -256,15 +258,48 @@ test('S60/G9（1.30.1）: 成功派发重置连击与参数签名；unknown tool
   })
   assert.equal(r.reason, 'blocked')
   assert.deepEqual(seen, [1, 1, 2, 1, 1], '成功后连击清零——其后 p:1 的前两次照常派发，第 3 次才拦')
-  // unknown tool：同名连错 2 次后换了参数 → 仍放行（照常报 unknown tool，不是 no-dispatch）
+  // unknown tool：同名同参数连错 2 次后换了参数 → 第 3 次仍放行（照常报 unknown tool，不是 no-dispatch）；
+  // 新参数这组再败 1 次（连击 3）→ 第 4 次同参数（{a:2}）才被拦——推进点记的必须是调用真实参数，不是常量 {}
+  // （1.30.1 变异批增强：变异 K08 把 unknown tool 推进点参数写成常量 {}，原 3 步序列测不出）
   log = new SessionLog()
-  seen = []
   r = await runTurn({
     log, turnId: 'T', tools: new Map(),
-    model: scriptedArgs([{ tool: 'nope', args: { a: 1 } }, { tool: 'nope', args: { a: 1 } }, { tool: 'nope', args: { a: 2 } }, { text: 'end' }]),
+    model: scriptedArgs([
+      { tool: 'nope', args: { a: 1 } }, { tool: 'nope', args: { a: 1 } },
+      { tool: 'nope', args: { a: 2 } }, { tool: 'nope', args: { a: 2 } },
+      { text: 'end' },
+    ]),
   })
-  assert.equal(r.reason, 'completed', '换参数的 unknown tool 调用照常派发（交回模型）')
-  assert.equal(noDispatch(log), 0)
+  assert.equal(r.reason, 'blocked', '换参数的 unknown tool 第 3 次照常派发；新参数这一组再败到阈值 → 第 4 次同参数被拦')
+  assert.equal(noDispatch(log), 1)
+  const unknownResults = log.events.filter(e => e.kind === 'toolResult') as unknown as Array<{ payload: { error?: string } }>
+  assert.ok(unknownResults[2]!.payload.error?.startsWith('unknown tool'), '第 3 次（换参数）照常派发为 unknown tool 错误')
+  assert.equal(unknownResults[3]!.payload.error, 'repeated-identical-failure: breaker tripped (no dispatch)')
+})
+
+test('S60/G9（1.30.1）: 参数签名遇 null 值不退化——带 null 字段时换参数仍放行（canon 不得因 null 抛错落入常量兜底）', async () => {
+  // 真实参数常带可选空字段（如 cursor: null）：canon 必须原样保留 null，而不是在 Object.keys(null) 抛错后
+  // 被 catch 兜成 String(args) 常量签名——那会让整类调用退回只认工具名（变异 K13：去掉 v !== null 守卫）。
+  const log = new SessionLog()
+  const seen: string[] = []
+  const f = readTool(async (args) => {
+    const path = (args as { path: string }).path
+    seen.push(path)
+    if (path !== 'b.py') throw new Error('ENOENT')
+    return 'ok'
+  })
+  const r = await runTurn({
+    log, turnId: 'T', tools: new Map([['f', f]]),
+    model: scriptedArgs([
+      { tool: 'f', args: { path: 'a.py', cursor: null } },
+      { tool: 'f', args: { path: 'a.py', cursor: null } },
+      { tool: 'f', args: { path: 'b.py', cursor: null } },
+      { text: 'end' },
+    ]),
+  })
+  assert.equal(r.reason, 'completed', '带 null 值的参数换路径不被误熔断（canon 的 null 守卫）')
+  assert.deepEqual(seen, ['a.py', 'a.py', 'b.py'], '3 次全部派发')
+  assert.equal(turnEndMeta(log)['gate'], undefined, '无 gate 键')
 })
 
 // ==================== G10：档位矩阵单一事实表 ====================
