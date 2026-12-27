@@ -19,9 +19,14 @@
  *   （字节不变）。**公开审计语义变更**：旧链上的用户拒绝已落 EXPIRED/timeout——append-only
  *   不改写，读侧 decision/decidedBy 原样渲染即兼容；此前的 EXPIRED 不再一律等于「没人及时答」。
  *   seam 零加法（Decision / decidedBy 联合类型既有成员）。
+ * 加法登记：1.30.2 —— 授权留痕 reason 脱敏（清单 F1，2026-12-27）：宿主模板把 resource（命令 / 路径 / URL /
+ *   参数 JSON 前 120 字）拼进原因串，而同一调用的 toolCall 事件参数已脱敏（M-10）——留痕事件曾是链上唯一的
+ *   密钥明文副本（K-FS-4「链上不得进密钥原文」）。#commit 落链前 reason 统一过 redactSecrets：一处兜住所有
+ *   宿主与所有模板；不含密钥的 reason 逐字节不变（旧链零漂移）；seam 零加法。
  */
 import type { SessionLog } from '../session/log.ts'
 import type { Capability } from '../sandbox/sandbox.ts'
+import { redactSecrets } from '../security/secrets.ts'
 
 export type Decision = 'APPROVED' | 'DENIED' | 'EXPIRED'
 export interface AuthzRequest {
@@ -179,13 +184,17 @@ export class AuthzService {
   #commit(d: AuthzDecision): AuthzDecision {
     const existing = this.#decisions.get(d.authorizationId)
     if (existing) return existing
-    this.#decisions.set(d.authorizationId, d)
+    // 1.30.2（清单 F1）：reason 落链前过 redactSecrets——归一在唯一出口做一次，缓存对象与落链 meta 同为脱敏形态
+    // （返回给宿主的决策对象不再携带明文）；不含密钥的 reason 原对象原样返回（逐字节不变）。
+    const safe = redactSecrets(d.reason).text
+    const committed = safe === d.reason ? d : { ...d, reason: safe }
+    this.#decisions.set(d.authorizationId, committed)
     // 授权留痕：authorization/* 事件（写会话日志先于执行——先落日志后放行由调用方保证顺序）；
     // 1.25.1：用户附注随决策事件 payload 落链（单事件完整审计面——Model-visible means logged 同源）
-    this.#log.append('runtime', 'turnEnd', `authz:${d.authorizationId}`, {
-      authorizationId: d.authorizationId, decision: d.decision, decidedBy: d.decidedBy, degraded: d.degraded,
-      ...(d.note ? { note: d.note } : {}),
-    }, { reason: d.reason })
-    return d
+    this.#log.append('runtime', 'turnEnd', `authz:${committed.authorizationId}`, {
+      authorizationId: committed.authorizationId, decision: committed.decision, decidedBy: committed.decidedBy, degraded: committed.degraded,
+      ...(committed.note ? { note: committed.note } : {}),
+    }, { reason: committed.reason })
+    return committed
   }
 }

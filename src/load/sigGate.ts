@@ -26,7 +26,7 @@ import { enforceSignature, type VerifierDeps } from './verifier.ts'
 import type { AllowedLabels, CounterName } from '../telemetry/metrics.ts'
 
 export interface SignatureGateOptions {
-  /** 缺省 'warn'（DEC-1 ②：1.0 以 warn 发布，宽限期到期翻转为 enforce = 计划内默认值变更） */
+  /** 缺省 'warn'（DEC-1 ②：1.0 以 warn 发布；宽限期 2026-12-25 到期复评 = 显式延期，复评触发见 S20 §5） */
   mode?: 'warn' | 'enforce'
   /** 信任锚公钥（ed25519 spki base64）；缺省走 CAR_TRUST_ROOT env，无则全部按 unsigned 处理 */
   trustRootPublicKey?: string

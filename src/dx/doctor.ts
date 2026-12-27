@@ -48,7 +48,7 @@ export function doctorKeychain(opts: { platform?: NodeJS.Platform } = {}): { ava
 }
 
 export interface SignatureCheck {
-  /** 生效模式（flag > env > 配置 > 缺省 warn——DEC-1 ②；enforce 缺省翻转 2026-12-25 登记计划内变更） */
+  /** 生效模式（flag > env > 配置 > 缺省 warn——DEC-1 ②；enforce 缺省翻转原定 2026-12-25，到期复评 2026-12-27 裁显式延期，见 S20 §5） */
   mode: 'warn' | 'enforce'
   /** 信任根通道：absent=未配置（全部插件按 unsigned 处理）；valid=在场且可解析；invalid=在场但解析失败（enforce 下拒签风险） */
   trustRoot: 'absent' | 'valid' | 'invalid'
@@ -75,7 +75,7 @@ export function doctorSignature(opts: { env?: NodeJS.ProcessEnv; cwd?: string; c
   const { mode } = mergeSignatureGate(env, cfg.error ? {} : cfg.config)
   const configFile: SignatureCheck['configFile'] = cfg.error ? 'invalid' : cfg.path ? 'found' : 'absent'
   const parts = [
-    `mode=${mode}${mode === 'warn' ? '（DEC-1 ② 缺省；2026-12-25 到期翻转）' : ''}`,
+    `mode=${mode}${mode === 'warn' ? '（DEC-1 ② 缺省；2026-12-25 到期复评 = 显式延期，见 S20 §5）' : ''}`,
     trustRoot === 'absent'
       ? '信任根未配置（全部插件按 unsigned 处理；car plugin-sign keygen 产出 .pub 即信任根）'
       : trustRoot === 'valid'
