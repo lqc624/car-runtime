@@ -147,7 +147,7 @@ export { verifyPluginFile, type SignatureGateOptions, type SigGateResult } from 
 export { shouldCompact, applyCompaction, planCompaction, pruneToolResults, liveSummaries, type CompactionConfig, type CompactionPlan, type InTurnCompaction, type ToolPrunePayload, type ToolPruneTarget, type LiveSummary } from './session/compact.ts'
 export { assembleModelPool, probePoolMember, type PoolMember, type PoolMemberHealth, type RoutingDecision, type RoutingAttempt } from './load/pool.ts'
 // —— 1.15.0（K-MEM-1 / D-46）：白盒记忆面 +（K-STEER-1 / D-47）：引导消息排队扫描 ——
-export { MemoryStore, loadMemoryForInjection, type MemoryEntry, type MemoryOp, type MemoryEventPayload, type MemoryInjectionResult } from './memory/store.ts'
+export { MemoryStore, loadMemoryForInjection, type MemoryEntry, type MemoryOp, type MemoryEventPayload, type MemoryInjectionResult, type MemoryEvidence } from './memory/store.ts'
 // —— 1.25.0（Z-5 / Q-Z1 / D-Z5-1~9）：记忆召回层（索引常驻 + 确定性召回；D-46 红线修订首次兑现）——
 export { buildMemoryIndex, recallMemories, type MemoryType, type MemoryIndexResult, type MemoryRecallResult } from './memory/store.ts'
 // —— 1.26.0（Z-1 / Q-Z2 / D-Z13-1~2）：会话内分叉面（同宿主消息边界分支——双向留痕；跨宿主迁移面不出面）——
@@ -162,3 +162,6 @@ export { recoverInterrupted, type RecoveryReport } from './loop/recover.ts'
 export { pairToolCalls, type ToolCallGeneration, type ToolPairing } from './session/toolPairing.ts'
 // —— 1.27.6（ZS-2 / 2026-12-08 会话交互借鉴篇 Q-ZS2）：排队消息撤回（唯一写入点——校验 + turn/retract 叙事）——
 export { retractQueuedTurn, type TurnRetractPayload } from './session/retract.ts'
+// —— 1.31.0（清单 C 组 · Harness² H2-2）：harness 现态只读投影（装配快照 + 六组 harness 面；指纹 = 规范化 JSON sha256；
+//    只读、redact、不导提示原文；dumpAssembly / dumpEventGraph 仍内部件不出面）——
+export { dumpHarnessSurface, type HarnessSurface, type HarnessSurfaceInput, type HarnessPromptInput, type HarnessToolInput } from './governance/dump.ts'

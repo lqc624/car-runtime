@@ -51,9 +51,11 @@ const SEAM_SYMBOLS = [
   // 1.30.0（K-5 / S95）：前序摘要合并——当前活着的摘要（宿主据此探测能力；MERGED_SUMMARY_MAX_CHARS /
   // supersededSummarySeqs / carriedSummariesOf 负面清单不出面）
   'liveSummaries',
+  // 1.31.0（清单 C 组 · Harness² H2-2）：harness 现态只读投影（dumpAssembly / dumpEventGraph 负面清单不出面）
+  'dumpHarnessSurface',
 ] as const
 
-test('src/seam.ts 导出面完整（54 运行时符号）', async () => {
+test('src/seam.ts 导出面完整（55 运行时符号）', async () => {
   const seam = await import('../src/seam.ts')
   const missing = SEAM_SYMBOLS.filter((n) => (seam as Record<string, unknown>)[n] === undefined)
   assert.deepEqual(missing, [], `缺符号: ${missing.join(',')}`)

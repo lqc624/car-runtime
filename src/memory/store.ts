@@ -52,6 +52,16 @@ export const MEMORY_TYPES = ['user', 'feedback', 'project', 'reference'] as cons
 
 export type MemoryType = (typeof MEMORY_TYPES)[number]
 
+/** H2-1（清单 C 组 · Harness²）：经验条目的执行证据回指（准入维度——这条经验凭什么进来）。
+ *  不参与召回匹配键面（不与 tags/keywords 并集，避免污染 Z-5 确定性召回）；不进注入预算口径。 */
+export interface MemoryEvidence {
+  /** 支撑该经验的链上事件 seq（tool-result / turn-end） */
+  seqs?: number[]
+  /** 支撑该经验的截图证据 id（B-3 evidence.ts index 形态） */
+  shotIds?: string[]
+  kind: 'tool-result' | 'screenshot' | 'turn-end'
+}
+
 export interface MemoryEntry {
   id: string
   text: string
@@ -66,6 +76,8 @@ export interface MemoryEntry {
   updatedAt: number
   /** 创建来源会话（write 时调用方提供；可溯性辅助，非鉴权字段） */
   sourceSession?: string
+  /** H2-1：执行证据回指（可选；缺席 = 无证据声明，存量兼容；不进召回键面 / 不进注入预算） */
+  evidence?: MemoryEvidence
 }
 
 /** 链上 memory 事件 payload 统一形态（kind='memory'，payload.type 区分操作） */
@@ -83,6 +95,8 @@ export interface MemoryEventPayload {
   keywords?: string[]
   /** rollback 溯源：被回退到的状态所对应的事件 seq */
   fromSeq?: number
+  /** H2-1：执行证据回指（显式提供时携带；null = 清空；未触碰 = 缺席——与 tags「带键/缺键」二义禁令同纪律） */
+  evidence?: MemoryEvidence | null
 }
 
 /** id 即文件名——禁路径穿越：字母数字开头，仅 [A-Za-z0-9._-]，且不接纳以 '.' 开头的隐藏态（write 派生 id 恒字母开头） */
@@ -200,7 +214,7 @@ export class MemoryStore {
    * 创建记忆：落 memory/write 事件（payload 携带完整正文 + 1.25 三可选键）→ 原子写文件 → 索引重写。
    * id 缺省派生 `mem-<ts36>-<rand>`；对已存在 id 冲突显式拒绝（改用 edit）。
    */
-  write(log: SessionLog, input: { id?: string; text: string; tags?: string[]; type?: MemoryType; description?: string; keywords?: string[]; sourceSession?: string }): MemoryEntry {
+  write(log: SessionLog, input: { id?: string; text: string; tags?: string[]; type?: MemoryType; description?: string; keywords?: string[]; sourceSession?: string; evidence?: MemoryEvidence }): MemoryEntry {
     if (!log || typeof log.append !== 'function') {
       throw new Error('CAR-E-MEM-NOCHAIN: 记忆 CRUD 必须传入会话链（D-46 ②：落链作用域 = 宿主指定活跃会话；无会话上下文显式拒绝，不留旁路写入通道）')
     }
@@ -220,6 +234,7 @@ export class MemoryStore {
     if (input.description) entry.description = input.description
     if (input.keywords?.length) entry.keywords = [...input.keywords]
     if (input.sourceSession) entry.sourceSession = input.sourceSession
+    if (input.evidence) entry.evidence = { ...input.evidence }
     log.append('user', 'memory', 'memory', {
       type: 'write',
       id,
@@ -228,6 +243,7 @@ export class MemoryStore {
       ...(entry.type ? { memType: entry.type } : {}),
       ...(entry.description ? { description: entry.description } : {}),
       ...(entry.keywords ? { keywords: entry.keywords } : {}),
+      ...(entry.evidence ? { evidence: entry.evidence } : {}),
     } satisfies MemoryEventPayload)
     try {
       this.#writeFile(entry)
@@ -244,7 +260,7 @@ export class MemoryStore {
    * undefined = 不变 / 显式 = 设置（type null = 清空；description '' = 清空；keywords [] = 清空）；
    * payload 显式键恒带（清空形态 = null/''/[]），未触碰键缺席（禁「带键/缺键」二义）。
    */
-  edit(log: SessionLog, id: string, text: string, tags?: string[], meta?: { type?: MemoryType | null; description?: string; keywords?: string[] }): MemoryEntry {
+  edit(log: SessionLog, id: string, text: string, tags?: string[], meta?: { type?: MemoryType | null; description?: string; keywords?: string[]; evidence?: MemoryEvidence | null }): MemoryEntry {
     if (!log || typeof log.append !== 'function') {
       throw new Error('CAR-E-MEM-NOCHAIN: 记忆 CRUD 必须传入会话链（D-46 ②；无会话上下文显式拒绝）')
     }
@@ -272,6 +288,12 @@ export class MemoryStore {
       if (meta!.keywords!.length) next.keywords = [...meta!.keywords!]
       else delete next.keywords
     }
+    // H2-1：evidence 同 tags 语义（undefined = 不变 / 显式 = 设置；null = 清空）
+    const evidenceSet = meta?.evidence !== undefined
+    if (evidenceSet) {
+      if (meta!.evidence) next.evidence = { ...meta!.evidence }
+      else delete next.evidence
+    }
     log.append('user', 'memory', 'memory', {
       type: 'edit',
       id,
@@ -281,6 +303,7 @@ export class MemoryStore {
       ...(typeSet ? { memType: meta!.type } : {}),
       ...(descSet ? { description: meta!.description } : {}),
       ...(kwSet ? { keywords: meta!.keywords } : {}),
+      ...(evidenceSet ? { evidence: meta!.evidence } : {}),
     } satisfies MemoryEventPayload)
     try {
       this.#writeFile(next as MemoryEntry)
@@ -341,6 +364,7 @@ export class MemoryStore {
         if (target.description) entry.description = target.description
         if (target.keywords?.length) entry.keywords = [...target.keywords]
         if (target.sourceSession) entry.sourceSession = target.sourceSession
+        if (target.evidence) entry.evidence = { ...target.evidence }
         this.#writeFile(entry)
         restored = entry
       } else {
@@ -369,21 +393,22 @@ export class MemoryStore {
    * 1.25（D-Z5-9）：type/description/keywords 三字段随栈重放消费（edit 显式键带值/清空形态
    * null/''/[]，未触碰键取前态——与 tags「带键/缺键」纪律同构）；重放对未知 type 透传不校验。
    */
-  #rebuildStates(log: SessionLog, id: string): Array<{ seq: number; present: boolean; text?: string; tags?: string[]; type?: MemoryType; description?: string; keywords?: string[]; createdAt?: number; sourceSession?: string }> {
+  #rebuildStates(log: SessionLog, id: string): Array<{ seq: number; present: boolean; text?: string; tags?: string[]; type?: MemoryType; description?: string; keywords?: string[]; createdAt?: number; sourceSession?: string; evidence?: MemoryEvidence }> {
     assertValidId(id)
-    const stack: Array<{ seq: number; present: boolean; text?: string; tags?: string[]; type?: MemoryType; description?: string; keywords?: string[]; createdAt?: number; sourceSession?: string }> = []
+    const stack: Array<{ seq: number; present: boolean; text?: string; tags?: string[]; type?: MemoryType; description?: string; keywords?: string[]; createdAt?: number; sourceSession?: string; evidence?: MemoryEvidence }> = []
     for (const e of log.events) {
       if (e.kind !== 'memory') continue
       const p = (e.payload ?? {}) as MemoryEventPayload
       if (p.id !== id) continue
       const prevTop = stack[stack.length - 1]
-      if (p.type === 'write') stack.push({ seq: e.seq, present: true, text: p.text, tags: p.tags, ...(p.memType ? { type: p.memType } : {}), ...(p.description ? { description: p.description } : {}), ...(p.keywords?.length ? { keywords: p.keywords } : {}), createdAt: e.ts, sourceSession: prevTop?.sourceSession })
+      if (p.type === 'write') stack.push({ seq: e.seq, present: true, text: p.text, tags: p.tags, ...(p.memType ? { type: p.memType } : {}), ...(p.description ? { description: p.description } : {}), ...(p.keywords?.length ? { keywords: p.keywords } : {}), ...(p.evidence ? { evidence: p.evidence } : {}), createdAt: e.ts, sourceSession: prevTop?.sourceSession })
       else if (p.type === 'edit') {
         // 显式键（含清空形态）覆盖前态；未触碰键继承前态（tags 同构）
         const nextType = p.memType !== undefined ? (p.memType ?? undefined) : prevTop?.type
         const nextDesc = p.description !== undefined ? (p.description || undefined) : prevTop?.description
         const nextKw = p.keywords !== undefined ? (p.keywords.length ? [...p.keywords] : undefined) : prevTop?.keywords
-        stack.push({ seq: e.seq, present: true, text: p.text, tags: p.tags !== undefined ? p.tags : prevTop?.tags, ...(nextType ? { type: nextType } : {}), ...(nextDesc ? { description: nextDesc } : {}), ...(nextKw?.length ? { keywords: nextKw } : {}), createdAt: prevTop?.createdAt ?? e.ts, sourceSession: prevTop?.sourceSession })
+        const nextEvidence = p.evidence !== undefined ? (p.evidence ?? undefined) : prevTop?.evidence
+        stack.push({ seq: e.seq, present: true, text: p.text, tags: p.tags !== undefined ? p.tags : prevTop?.tags, ...(nextType ? { type: nextType } : {}), ...(nextDesc ? { description: nextDesc } : {}), ...(nextKw?.length ? { keywords: nextKw } : {}), ...(nextEvidence ? { evidence: nextEvidence } : {}), createdAt: prevTop?.createdAt ?? e.ts, sourceSession: prevTop?.sourceSession })
       } else if (p.type === 'delete') stack.push({ seq: e.seq, present: false })
       else if (p.type === 'rollback') stack.pop() // 单步回退重放同构（栈空 pop 为坏链防御——正常链形不发生）
     }

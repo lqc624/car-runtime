@@ -12,6 +12,12 @@ export interface PluginDef {
   name: string
   /** 声明所需服务依赖；加载顺序由依赖推导（缺依赖 = PENDING 等待，不手工编排） */
   inject?: string[]
+  /**
+   * 声明本插件提供的服务 key 集（totality on provision 的可检查形态，Cordis CD-1 / Def 76）。
+   * mount() 在 apply() 返回后校验：声明的 key 必须全部已在 services 中且 provider 是本插件，
+   * 缺一即加载期显式拒绝。未声明则不校验（既有用例行为不变）。
+   */
+  provides?: string[]
   apply(ctx: PluginContext): void | Promise<void>
 }
 export interface DisposeReport {
@@ -86,6 +92,16 @@ export class Context {
     }
     const ret = def.apply(pluginCtx)
     if (ret && typeof (ret as any).then === 'function') throw new Error(`${DEP_CYCLE}: async apply 不被 S1 骨架支持（启动期必须同步完成注册，异步初始化请走 effect）`)
+    // CD-1（totality on provision）：声明的 provides 必须全部已提供且 provider 是本插件——缺一即加载期显式拒绝
+    if (def.provides) {
+      const missing = def.provides.filter(k => {
+        const s = this.services.get(k)
+        return !s || s.provider !== def.name
+      })
+      if (missing.length) {
+        throw new Error(`${DEP_CYCLE}: plugin "${def.name}" declares provides [${def.provides.join(', ')}] but missing or not owned: [${missing.join(', ')}] (totality on provision)`)
+      }
+    }
     // 新提供的服务可能解锁 PENDING 插件
     this.tryMountPending()
   }
