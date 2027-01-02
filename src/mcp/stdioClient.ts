@@ -9,18 +9,50 @@
  *  - stderr 不透传（server 诊断输出与协议通道隔离）；close = kill（car run 收口调用）；
  *  - H-4（安全复核 2026-11-29 P1）：spawn env = 白名单（buildChildEnv）——不再整继承
  *    process.env（端点 Key 等机密不出进程边界；显式 env 由调用方配置面另行合并）。
+ *  - OR-A4（2027-01-02 修复类，九篇裁决 Q-OR-4 = A）：H-4 头注承诺的「显式 env 由调用方在白名单
+ *    结果之上合并」此前从未兑现——config schema / CLI 帮助 / 网关明文门都已出货，但 spawn 只吃
+ *    白名单，子进程静默拿不到声明 env（需要凭据的 stdio server 实际不可用）。本件补 StdioServerSpec.env
+ *    可选字段（契约加法登记 seam.ts 头注，运行时符号零加法）+ resolveStdioEnv 单点：镜像 HTTP 侧
+ *    resolveMcpHeaders——原始值先过明文凭据门（展开前）、`${NAME}` 任意位置展开、引用缺席显式报错
+ *    （fail-visible，禁静默空值）；解析值只进 spawn env，永不落链 / 日志 / LLM 投影（调用方手里的
+ *    spec.env 保持原始引用形态）。无 env 声明 → spawn env = buildChildEnv() 逐字节不变。
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { buildChildEnv } from '../security/childEnv.ts'
-import type { ClientTransport, JsonRpcResponse } from './gateway.ts'
+import { containsPlaintextCredential, type ClientTransport, type JsonRpcResponse } from './gateway.ts'
 
 export interface StdioServerSpec {
   command: string
   args?: string[]
+  /** OR-A4：显式启动环境（原始 `${NAME}` 引用形态；明文拒绝 + 引用展开在 resolveStdioEnv 单点） */
+  env?: Record<string, string>
+}
+
+/**
+ * OR-A4 · 显式 env 合并（H-4 白名单基座之上；纯函数零 I/O）。无 raw → buildChildEnv() 本体（空态零漂移）。
+ * 顺序铁律：先明文门后展开——`${REF}` 不命中模式、明文 sk- 直接拒（与 McpGateway.register 同守卫双保险）。
+ */
+function resolveStdioEnv(raw: Record<string, string> | undefined, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const out = buildChildEnv(env)
+  if (!raw) return out
+  const cred = containsPlaintextCredential(raw)
+  if (cred) throw new Error(`CAR-E-MCP: ${cred}`)
+  for (const [k, v] of Object.entries(raw)) {
+    out[k] = v.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_all, name: string) => {
+      const val = env[name]
+      if (val === undefined || val === '') {
+        throw new Error(`CAR-E-MCP: env.${k} 引用的环境变量 ${name} 未设置（fail-visible，禁静默空值）`)
+      }
+      return val
+    })
+  }
+  return out
 }
 
 export function createStdioClientTransport(spec: StdioServerSpec): ClientTransport & { readonly alive: () => boolean } {
-  const child: ChildProcess = spawn(spec.command, spec.args ?? [], { stdio: ['pipe', 'pipe', 'pipe'], env: buildChildEnv() })
+  // OR-A4：解析在 spawn 之前——坏声明（明文 / 引用缺席）同步抛出，不拉起一个注定不可用的子进程
+  const childEnv = resolveStdioEnv(spec.env)
+  const child: ChildProcess = spawn(spec.command, spec.args ?? [], { stdio: ['pipe', 'pipe', 'pipe'], env: childEnv })
   const pending = new Map<number, (res: JsonRpcResponse) => void>()
   let buffer = ''
   let exited = false

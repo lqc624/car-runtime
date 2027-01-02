@@ -719,6 +719,12 @@ function mergeAnthropicUsage(
  * 1.20-K1（D-48 P2）：滚动断点——白名单命中时在尾部消息挂第二处断点（缺省 1 个，只块化命中
  * 消息），键 = 路由身份（rollingIdentity，池成员 = m.id）；CAR_LLM_PROMPT_CACHE_ROLLING
  * 逗号清单（'off' = 显式清空，无通配）+ CAR_LLM_PROMPT_CACHE_ROLLING_BREAKPOINTS（1..3 钳制）。
+ * 2027-01-02（AT-1 纪律注记，与 system 锚点稳定并列）：Anthropic 缓存前缀层级 = tools → system →
+ * messages——tools 数组本函数无 cache_control 断点，但它是 system 断点所缓存前缀的第一段。**工具面摘挂
+ * （F7 toolface/change：知识工具开关 / readonly 策略位移除）= 缓存前缀失效事件**，下一次请求整段前缀
+ * 重建（usage.cacheCreationTokens 尖峰）。稳定性纪律：无 toolface/change 的连续请求，tools 声明数组
+ * （name+description+input_schema 序列化）必须逐字节一致——同会话内禁无事件漂移（顺序 / 描述文案 /
+ * schema 键序）；摘挂 = 必然失效，不在内核层规避（模型可见性正确优先于缓存命中）。
  */
 function promptCacheOff(): boolean {
   return process.env.CAR_LLM_PROMPT_CACHE === 'off'

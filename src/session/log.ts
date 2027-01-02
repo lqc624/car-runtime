@@ -307,9 +307,20 @@ export class SessionLog {
     // 1.29（K-2）：kept 在场时保留为原文的事件也算活区间（kept 缺席 = 1.27.7 表达式原样）
     const inLiveRegion = (e: SessionEvent): boolean =>
       (kept !== undefined && kept.has(e.seq)) || compactedUpTo === undefined || e.seq >= compactedUpTo
-    const projected = scoped.some(isDispatchNarrative)
+    let projected = scoped.some(isDispatchNarrative)
       ? anchorQueuedInputs(scoped.filter(e => !hidden(e)), compactedUpTo, kept)
       : compactedUpTo !== undefined ? scoped.filter(e => inLiveRegion(e) && !hidden(e)) : scoped.filter(e => !hidden(e))
+    // I-2（G/I-CONF-1，2027-01-02）：画像注入「同类最新一份覆盖」——严格 opt-in：取代者 = projected 中
+    // kind='system' + 字符串 payload + meta.injection='user-profile' + meta.replace===true 的 seq 最大者；
+    // 存在则其之前的全部 user-profile 注入（任意形态）不再出站。取代关系只看 upTo 前缀切片——取代事件
+    // 落链之前发起的快照其前缀不含它，重算与旧版逐字节一致（N1 自洽）；链不改写（append-only /
+    // verifyChain 不变），compact 折叠已在上方完成、摘要照常出站（win 若被折叠则不在 projected，自然不存在）。
+    // 无 opt-in 事件的链（persona / repo-wiki / 旧形态 user-profile）不进本分支，逐字节不变。
+    let profileWinSeq = -1
+    for (const e of projected) {
+      if (e.kind === 'system' && typeof e.payload === 'string' && e.meta?.injection === 'user-profile' && e.meta?.replace === true) profileWinSeq = e.seq
+    }
+    if (profileWinSeq >= 0) projected = projected.filter(e => !(e.seq < profileWinSeq && e.kind === 'system' && e.meta?.injection === 'user-profile'))
     // 1.27.4（S-08）：同 id 配对按**调用代次**（session/toolPairing 单点规则——恢复 / 结算 / 压缩
     // 同一函数）：结果归入其之前最近的同 id 调用，每代次投影自己的最后一条结果——同 id 跨回合
     // 重号不再吞前一代的结果（旧全局 lastSeq 只剩最后一代，前代 toolCall 无结果）。单代次链
@@ -393,6 +404,8 @@ export class SessionLog {
         // payload 字符串 = system prompt（1.4-S2）/ persona 注入（T-MP）——设计内模型可见，保持投影。
         // 隔断语义不变（对象 system 仍隔断跨叙事 thinking 附加——上一行口径）。
         if (typeof e.payload !== 'string') continue
+        // I-2：opt-in 清空（replace:true + 空载荷）不往 out 里塞空 system 消息（对象叙事不受影响）
+        if (e.payload === '' && e.meta?.injection === 'user-profile' && e.meta?.replace === true) continue
         out.push({ role: 'system', content: e.payload })
       }
       else if (e.kind === 'user') out.push({ role: 'user', content: e.payload })

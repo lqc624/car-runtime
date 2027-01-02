@@ -295,7 +295,7 @@ async function main(): Promise<number> {
             // 1.5-S2（D-21）：url = 远程 Streamable HTTP（懒 initialize + 会话头）；command = stdio 本地进程
             const transport = spec.url
               ? createHttpMcpTransport({ url: spec.url, headers: resolveMcpHeaders(spec.headers ?? {}) })
-              : createStdioClientTransport({ command: spec.command!, args: spec.args })
+              : createStdioClientTransport({ command: spec.command!, args: spec.args, env: spec.env }) // OR-A4：env 以原始引用形态进工厂（展开值只进 spawn env；register 守卫仍见 ${REF}）
             mcpTransports.push(transport)
             const mcpTools = await gw.register({ serverId: id, transport, env: spec.env })
             for (const t of mcpTools) {

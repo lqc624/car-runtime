@@ -113,6 +113,22 @@
  * 与投影同 1.29 逐字节一致；旧链（无 supersedes 键）投影不变。
  * 负面清单（不出面）：MERGED_SUMMARY_MAX_CHARS / supersededSummarySeqs / carriedSummariesOf（投影与合并共用的
  * 内部单点——语义经 liveSummaries 与 applyCompaction 可达）。
+ * 契约加法登记（运行时符号零加法，seam 55 不变；版本号由发版链定——1.32.0 留给 Cordis 批二）——
+ * 2027-01-02 九篇裁决三件（《CAR待拍板清单》H 组 H13 / H27 / H17，落码记录《内核借鉴三件-OR-A4-AT2-I2》）：
+ *   OR-A4（Q-OR-4 = A 修复类）：StdioServerSpec.env 可选字段——stdio 显式启动环境，原始 `${NAME}` 引用形态；
+ *   明文拒绝 + 引用展开在 createStdioClientTransport 内单点 resolveStdioEnv（先拒后展开；引用缺席 CAR-E-MCP
+ *   fail-visible）；解析值只进 spawn env，永不落链 / 日志 / 投影；无声明 = buildChildEnv 白名单逐字节不变。
+ *   两宿主接线：CLI 随本版；桌面 toolSources 随桌面升级本版后跟（禁在 node_modules 私补）。
+ *   AT-2（AT-Q2 = A）：McpToolDefinition.destructiveHint 加法字段（仅 annotations.destructiveHint === true
+ *   落键——宿主决策点升档信号〔恒逐次人审，AT-Q4〕）；declaredSideEffect 解析改走 resolveDeclaredSideEffect
+ *   （内部 sideEffect > destructiveHint 升档 > readOnlyHint 降档 > write；缺席仍 write，T-22 缺省不动）。
+ *   resolveDeclaredSideEffect / McpToolAnnotations / resolveStdioEnv = 内部件不出面（宿主读 McpToolDefinition 即可）。
+ *   I-2（G/I-CONF-1 = A）：deriveMessages 语义登记——opt-in 画像取代：meta.injection='user-profile' 且
+ *   meta.replace===true 的字符串 system 事件（seq 最大者）之前的 user-profile 注入不再出站、空载荷 clear
+ *   不出站；旧链与其它 injection（persona / repo-wiki …）逐字节不变；EventKind 零新增。
+ * 负面清单登记（DF-Q1 = A，清单 H30）：HostGateway / HOST_TOOLS（src/host/hostGateway.ts）与 createRuntimeFacade
+ *   （src/host/facade.ts）——宿主 → CAR 的 MCP server 侧兼容面，仅 CLI mcp-serve 装配可达；不出面、不新增
+ *   消费通道（出面待平台线重启另裁；深导入 = 违规，桌面 / 平台分层门禁兜底）。
  */
 export { SessionLog, loadSessionLog, deriveSessionId, type SessionEvent, type EventKind, type Actor } from './session/log.ts'
 export { SessionFileStore } from './session/store.ts'

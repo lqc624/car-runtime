@@ -18,6 +18,16 @@
  * 载体由传输层自选（HTTP 通道注入 `traceparent` 请求头〔W3C Trace Context 惯例〕；stdio 通道
  * 忽略 opts，`params._meta` 载体不变）。`_meta` 注入口径一字节不动——otel 开时 HTTP 请求
  * 双载体同值（头为主消费面，登记）；otel 关时双载体零注入（头面与字节面不变）。
+ *
+ * 2027-01-02（AT-2，九篇裁决 AT-Q2 = A）：sideEffect 标准来源 = MCP 规范 `annotations`（真实 server 发
+ * annotations、不发 CAR 内部顶层 sideEffect，此前几乎全部塌缩到 write 缺省）。解析优先级：
+ *   1. t.sideEffect（CAR 内部字段，既有，兼容保留——仅 'readonly' / 'write' 为有效声明）
+ *   2. annotations.destructiveHint === true → 'write'（升档信号优先于只读降档，矛盾声明 fail-closed）
+ *   3. annotations.readOnlyHint === true   → 'readonly'
+ *   4. 缺席 / 不可解析 → 'write'（T-22 最高约束，逐字节不变）
+ * 另透传 destructiveHint:true（McpToolDefinition.destructiveHint 加法字段——供宿主决策点升档
+ * 〔恒逐次人审，AT-Q4〕；非 true 不落键，无 annotations 的 server 工具定义对象逐字节不变）。
+ * annotations 是 server 自述（可误标）——只读降档不松动任何缺省：只读策略下是否放行维持全拒（AT-Q3 = B）。
  */
 export interface JsonRpcRequest { jsonrpc: '2.0'; id: number; method: string; params?: unknown }
 export interface JsonRpcResponse { jsonrpc: '2.0'; id: number; result?: unknown; error?: { code: number; message: string } }
@@ -65,12 +75,35 @@ export interface McpServerConfig {
   env?: Record<string, string>
 }
 
+/** MCP 规范 tool 对象的 annotations（server 自述提示，全部可选；AT-2 消费 readOnlyHint / destructiveHint） */
+export interface McpToolAnnotations {
+  title?: string
+  readOnlyHint?: boolean
+  destructiveHint?: boolean
+  idempotentHint?: boolean
+  openWorldHint?: boolean
+}
+
+/**
+ * AT-2 · 声明优先级单点（纯函数）：内部 sideEffect > destructiveHint 升档 > readOnlyHint 降档 > write。
+ * 严格布尔（`=== true`）——字符串 "true" 等真值垃圾不认；内部字段仅 'readonly' / 'write' 为有效声明。
+ */
+export function resolveDeclaredSideEffect(t: { sideEffect?: unknown; annotations?: unknown }): 'readonly' | 'write' {
+  if (t.sideEffect === 'readonly' || t.sideEffect === 'write') return t.sideEffect
+  const ann = (t.annotations ?? null) as Partial<McpToolAnnotations> | null
+  if (ann?.destructiveHint === true) return 'write'
+  if (ann?.readOnlyHint === true) return 'readonly'
+  return 'write'
+}
+
 export interface McpToolDefinition {
   serverId: string
   name: string
   description?: string
   /** 未声明按 write 最高约束（T-22：安全默认） */
   declaredSideEffect?: 'readonly' | 'write'
+  /** AT-2：annotations.destructiveHint === true 的升档信号（仅 true 落键；宿主决策点据此禁会话级放行） */
+  destructiveHint?: boolean
   /** 工具入参 JSON Schema（MCP tools/list 原样捕获，M5 DEC-4 深度参数渲染消费源） */
   inputSchema?: unknown
 }
@@ -90,12 +123,15 @@ export class McpGateway {
     if (cred) throw new Error(`CAR-E-MCP: ${cred}`)
     this.#servers.set(cfg.serverId, cfg)
     const res = await cfg.transport.send({ jsonrpc: '2.0', id: this.#nextId++, method: 'tools/list' })
-    const tools = (res.result as { tools: Array<{ name: string; description?: string; sideEffect?: 'readonly' | 'write'; inputSchema?: unknown }> }).tools
+    const tools = (res.result as { tools: Array<{ name: string; description?: string; sideEffect?: unknown; annotations?: unknown; inputSchema?: unknown }> }).tools
     for (const t of tools) {
       // T-22：未声明 sideEffect 按 write 最高约束收敛（安全默认，注册时强制）
+      // AT-2：解析走 resolveDeclaredSideEffect 单点（内部字段 > annotations 升档 > 降档 > write）
+      const destructive = ((t.annotations ?? null) as Partial<McpToolAnnotations> | null)?.destructiveHint === true
       this.#tools.set(`${cfg.serverId}:${t.name}`, {
         serverId: cfg.serverId, name: t.name, description: t.description,
-        declaredSideEffect: t.sideEffect ?? 'write',
+        declaredSideEffect: resolveDeclaredSideEffect(t),
+        ...(destructive ? { destructiveHint: true } : {}),
         inputSchema: t.inputSchema,
       })
     }
